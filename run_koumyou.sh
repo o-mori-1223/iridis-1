@@ -8,5 +8,5 @@
 # Usage: bash run_koumyou.sh   (or: wsl bash ~/run_koumyou.sh  from Windows)
 set -e
 source ~/s4env/bin/activate
-cd "/mnt/c/Users/bozu1/OneDrive/デスクトップ/lab/koumyou_sim"
+cd "$(dirname "$(readlink -f "$0")")"   # このスクリプトのあるフォルダ（PC ごとのパスに依存しない）
 streamlit run iridis.py
