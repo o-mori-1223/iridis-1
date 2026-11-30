@@ -413,9 +413,12 @@ def _apply_to_editor(cand):
                 lyr['id'] = n
             ss.update(array_layers=layers, _array_layer_id=n, pitch_x=float(ap['pitch_nm']),
                       lattice_shape='六方格子' if ap['lattice'] == 'hex' else '正方格子',
-                      lens_enabled=False, step_enabled=False, sc_enabled=False)
+                      lens_enabled=False, step_enabled=False, sc_enabled=False,
+                      # 逆設計の値と同じになるよう、次数も合わせる（49 のままだと Si の球などで色が大きく変わる）
+                      norder=int(cand['norder']))
             ss['inv_flash'] = (f'「🧱 構造」に反映しました（{msg}）。それまでの層構成は置き換わり、基板段差・レンズ状の凹凸・'
-                               f'周期領域は使わない設定になっています。ふだんの計算では NumBasis を {cand["norder"]} にすると同じ値になります。')
+                               f'周期領域は使わない設定になっています。逆設計の値と同じになるよう、NumBasis を '
+                               f'{cand["norder"]} にしました。')
             return
         cols = copy.deepcopy(ap['columns'])
     n_col, n_lay = int(ss.get('_ncol_id', 0) or 0), int(ss.get('_nlayer_id', 0) or 0)
@@ -426,7 +429,11 @@ def _apply_to_editor(cand):
             n_lay += 1
             fl['id'] = n_lay
     ss.update(columns=cols, _ncol_id=n_col, _nlayer_id=n_lay)
-    ss['inv_flash'] = f'「🧱 構造」に反映しました（{msg}）。それまでの列は置き換わっています。'
+    note = ''
+    if cand['family'] != 'film':     # 平らな膜は次数によらない。格子・列構造は逆設計と同じ次数にする
+        ss['nOrder'] = int(cand['norder'])
+        note = f'逆設計の値と同じになるよう、NumBasis を {cand["norder"]} にしました。'
+    ss['inv_flash'] = f'「🧱 構造」に反映しました（{msg}）。それまでの列は置き換わっています。{note}'
 
 
 def _swatch(hex_, label):
