@@ -109,10 +109,24 @@ def _add_outlined_line(fig, x, y, color, name, dash=None):
                              hovertemplate='%{x:.0f} nm: %{y:.3f}<extra></extra>'))
 
 
-def _preview_layout(fig):
-    fig.update_layout(height=240, margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation='h', y=1.15),
-                      xaxis_title='波長 [nm]', yaxis_title='反射率', yaxis_range=[0, 1.02], xaxis_range=[380, 780])
+# グラフの描画領域は、解析結果の表示（RCWA2D/color_display_template.html）と同じ正方形（縦 = 横）にする
+_PLOT_SIDE_PX = 380
+_PLOT_MARGIN = dict(l=60, r=20, t=70, b=50)   # 上は凡例（2 行まで）の分
+
+
+def _square_layout(fig, **kw):
+    """描画領域を _PLOT_SIDE_PX の正方形にする（余白を固定し、自動で広げない）。"""
+    m = _PLOT_MARGIN
+    fig.update_layout(width=_PLOT_SIDE_PX + m['l'] + m['r'], height=_PLOT_SIDE_PX + m['t'] + m['b'], margin=m,
+                      legend=dict(orientation='h', yanchor='bottom', y=1.02, x=0), xaxis_title='波長 [nm]',
+                      yaxis_title='反射率', **kw)
+    fig.update_xaxes(automargin=False)
+    fig.update_yaxes(automargin=False)
     return fig
+
+
+def _preview_layout(fig):
+    return _square_layout(fig, yaxis_range=[0, 1.02], xaxis_range=[380, 780])
 
 
 def _target_preview(angles, hexes):
@@ -127,7 +141,7 @@ def _target_preview(angles, hexes):
         _add_outlined_line(fig, cm.CIE_WL, R, h, '・'.join(f'{a:g}°' for a in angs) + f' {h}')
         if de > 1.0:
             bad.append(f'{h}（出せる一番近い色 {got}、ΔE₀₀ {de:.1f}）')
-    st.plotly_chart(_preview_layout(fig), key='inv_target_fig')
+    st.plotly_chart(_preview_layout(fig), key='inv_target_fig', width='content')
     st.caption('目標の色になる反射スペクトルの例。同じ色になるスペクトルは無数にあり、これはその 1 つ'
                '（なめらかで、反射率がなるべく小さいもの）。山の位置と高さ（明るさ）の目安に。',
                help='反射率を 0〜1 に限って、目標の色（D65 光源・2° 視野）とぴったり同じ色になるスペクトルのうち、'
@@ -188,7 +202,7 @@ def render_target():
     hx = cm.xyz_to_hex(cm.spectrum_to_xyz(cm.to_cie_grid(wl, R)))
     fig = go.Figure()
     _add_outlined_line(fig, wl, R, hx, f'目標（この反射率の色 {hx}）')
-    st.plotly_chart(_preview_layout(fig), key='inv_target_fig')
+    st.plotly_chart(_preview_layout(fig), key='inv_target_fig', width='content')
     return SpectrumTarget(wl, R, angle), f'{up.name}（θ={angle:g}°）', None
 
 
@@ -497,9 +511,7 @@ def _detail_fig(cand, res):
     if res['kind'] == 'spectrum':
         fig.add_trace(go.Scatter(x=res['target']['wl_nm'], y=res['target']['R'], mode='markers', name='目標',
                                  marker=dict(size=5, color='#555')))
-    fig.update_layout(height=320, margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation='h', y=1.12),
-                      xaxis_title='波長 [nm]', yaxis_title='反射率', yaxis_range=[0, 1])
-    return fig
+    return _square_layout(fig, yaxis_range=[0, 1])
 
 
 def _period_text(pc):
@@ -563,7 +575,7 @@ def render_results(res, result_key, nk_subst_fn, n_env):
             with st.spinner('S4 で計算中…'):
                 st.session_state['inv_s4_rows'] = (id(cand), _s4_check(cand, res, nk_subst_fn, n_env))
     with d2:
-        st.plotly_chart(_detail_fig(cand, res), width='stretch')
+        st.plotly_chart(_detail_fig(cand, res), width='content')
     if cand.get('mie_sphere'):
         t = _period_text(cand.get('period_check'))
         if t:
