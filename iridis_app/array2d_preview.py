@@ -2,10 +2,10 @@
 import numpy as np
 import plotly.graph_objects as go
 
-from RCWA2D.structure_builder import ENV_MATERIAL, SUBST_MATERIAL, _expand_to_bands
+from RCWA2D.structure_builder import SUBST_MATERIAL, _expand_to_bands
 
 from .array2d_model import (PARTICLE_TYPES, expand_layer_spec, hcylinder_footprint_nm, layer_thickness_nm,
-                            preview_color_map)
+                            material_label, medium_of, preview_color_map)
 
 _SUBST_COLOR = "#a0b8cc"
 # plotly 既定の照明は縁が白く光る（fresnel・鏡面反射）ため、輪郭がぼやけて見える。拡散光中心にする。
@@ -225,9 +225,7 @@ def structure_preview_fig(array_layers, a1, a2, subst_label, lattice_shape,
             fy0, fy1 = min(fy0, cy - ry), max(fy1, cy + ry)
 
     def mat_label(name):
-        if name == ENV_MATERIAL: return '環境と同じ'
-        if name == SUBST_MATERIAL: return f'基板と同じ ({subst_label})'
-        return name
+        return material_label(name, subst_label)
 
     def mat_color(name, default):
         return _SUBST_COLOR if name == SUBST_MATERIAL else default
@@ -286,10 +284,17 @@ def structure_preview_fig(array_layers, a1, a2, subst_label, lattice_shape,
                                      hovertext=f"{mat_label(lyr['material'])}<br>{th:.0f}nm"))
         else:
             r_ = lyr['radius_nm']
-            bg = lyr['bg_material']
-            traces.append(wall_mesh3d(fx0, fx1, fy0, fy1, z_cur, z_cur + th,
-                                      color=mat_color(bg, "#d8dde2" if bg == ENV_MATERIAL else "#c8dcee"),
-                                      opacity=0.25, hovertext=f"背景: {mat_label(bg)}"))
+            med = medium_of(lyr)   # 周りの媒質（高さ mh まで）。その上は環境
+            mh = min(med[1], th) if med else 0.0
+            if med:
+                traces.append(wall_mesh3d(fx0, fx1, fy0, fy1, z_cur, z_cur + mh,
+                                          color=mat_color(med[0], color_map.get(med[0], "#c8dcee")), opacity=0.25,
+                                          hovertext=f"周りの媒質: {mat_label(med[0])}（高さ {med[1]:.0f} nm）"))
+            if mh < th:
+                traces.append(wall_mesh3d(fx0, fx1, fy0, fy1, z_cur + mh, z_cur + th, color="#d8dde2",
+                                          opacity=0.25, hovertext="背景: 環境と同じ"))
+            if med and mh > 0:
+                edges.rect(fx0, fx1, fy0, fy1, z_cur + mh)
             hover = f"{mat_label(lyr['material'])}<br>r={r_:.0f}nm"
             ox, oy = lyr.get('cx_nm', 0.0), lyr.get('cy_nm', 0.0)
             for pt in lattice_pts:

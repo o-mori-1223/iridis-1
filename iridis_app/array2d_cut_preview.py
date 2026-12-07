@@ -16,6 +16,7 @@ import plotly.graph_objects as go
 from RCWA2D.cylinder_cut import circle_polygon
 from RCWA2D.structure_builder import ENV_MATERIAL, SUBST_MATERIAL
 
+from .array2d_model import material_label
 from .array2d_preview import MESH_LIGHTING, _AXIS_COLOR, _SUBST_COLOR, _Edges, _axis
 
 _CONTAINER_OPACITY = 0.35   # 中に別の形を含む形
@@ -128,7 +129,7 @@ def cut_model_fig(layers, A1, A2, color_map, subst_label, z_bottom_nm=0.0, title
     def label(m):
         if m == SUBST_MATERIAL:
             return f"基板 ({subst_label})"
-        return "環境と同じ" if m == ENV_MATERIAL else m
+        return "環境と同じ" if m == ENV_MATERIAL else material_label(m)
 
     traces = []
     for mat, op, v, t in groups.items():

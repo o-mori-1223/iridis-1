@@ -13,6 +13,7 @@ import numpy as np
 
 from RCWA2D.structure_builder import ENV_MATERIAL, SUBST_MATERIAL
 
+from .array2d_model import is_custom_material
 from .records import from_jsonable_array, nk_snapshot
 
 # 「環境と同じ」「基板と同じ」を表す印。nk ファイルではないので、無い材質の確認から外す
@@ -42,12 +43,16 @@ def _renumber(items, counter_key, ss):
 
 
 def _materials_in(obj):
-    """層・レシピの入れ子から材質名（material / bg_material / mat_a / mat_b）を集める。"""
+    """層・レシピの入れ子から材質名（material / bg_material / mat_a / mat_b）を集める。
+    周りの媒質（'medium'）は、nk ファイルを選んだときだけその材質を数える（n, k の入力なら nk ファイルは要らない）。"""
     found = set()
     if isinstance(obj, dict):
         for k, v in obj.items():
             if k in ("material", "bg_material", "mat_a", "mat_b") and isinstance(v, str):
                 found.add(v)
+            elif k == "medium" and isinstance(v, dict):
+                if v.get("source") == "nk" and isinstance(v.get("material"), str):
+                    found.add(v["material"])
             else:
                 found |= _materials_in(v)
     elif isinstance(obj, list):
@@ -57,7 +62,7 @@ def _materials_in(obj):
 
 
 def _check_materials(names, nk_namelist, warn):
-    missing = sorted(n for n in names if n not in nk_namelist and n not in _SENTINELS)
+    missing = sorted(n for n in names if n not in nk_namelist and n not in _SENTINELS and not is_custom_material(n))
     if missing:
         warn.append(f"この PC に無い材質があります: {', '.join(missing)}（data/nk に .nk を置いてから読み込み直してください）")
 

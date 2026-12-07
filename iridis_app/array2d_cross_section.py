@@ -7,7 +7,7 @@ import plotly.graph_objects as go
 
 from RCWA2D.structure_builder import ENV_MATERIAL, SUBST_MATERIAL
 
-from .array2d_model import PREVIEW_PALETTE
+from .array2d_model import PREVIEW_PALETTE, material_label
 
 _SUBST_COLOR = "#a0b8cc"
 _ENV_COLOR = "#ffffff"
@@ -116,7 +116,7 @@ def stack_cross_section_fig(layers, a1, a2, pos_nm, color_map, subst_label, n_pe
             return f"基板（{subst_label}）"
         if m == ENV_MATERIAL:
             return "環境"
-        return m
+        return material_label(m)
 
     # 材質ごとに長方形をまとめて1トレースにする（None 区切りの塗りつぶし）
     rects = {}

@@ -7,12 +7,43 @@
 """
 import numpy as np
 
-from ...rcwa_s4_array2d_backend import ENV_MATERIAL, sphere_disk_layers
+from ...material_spec import custom_material_name
+from ...rcwa_s4_array2d_backend import ENV_MATERIAL, SUBST_MATERIAL, fill_medium, sphere_disk_layers
 from .. import mie
 from ..runner import Level, Var, snap_vars
 
 PERIOD_SHIFT = 0.05
 _HEX = 2.0 / np.sqrt(3.0)
+MEDIUM_HEIGHT_MODES = ('top', 'ratio', 'nm')
+
+
+class Medium:
+    """粒子の周りを埋める媒質。source: 'nk'（material = nk ファイルの名前。SUBST_MATERIAL なら基板と同じ）か
+    'custom'（n, k の一定値）。高さ: mode='top' なら粒子の上端まで、'ratio' なら粒子の高さ × value、
+    'nm' なら value [nm]（粒子より高ければ、粒子の上に媒質の膜ができる）。高さは基板の面から測る。"""
+
+    def __init__(self, source='nk', material='SiO2', n=1.45, k=0.0, mode='top', value=1.0):
+        if source not in ('nk', 'custom') or mode not in MEDIUM_HEIGHT_MODES:
+            raise ValueError(f'媒質の指定が正しくありません（source={source}, mode={mode}）。')
+        self.source, self.mode, self.value = source, mode, float(value)
+        self.n, self.k = float(n), float(k)
+        self.material = custom_material_name(n, k) if source == 'custom' else material
+
+    def height_nm(self, particle_h):
+        return {'top': particle_h, 'ratio': self.value * particle_h, 'nm': self.value}[self.mode]
+
+    def label(self):
+        if self.material == SUBST_MATERIAL:
+            mat = '基板と同じ'
+        else:
+            mat = f'n={self.n:g}, k={self.k:g}' if self.source == 'custom' else self.material
+        h = {'top': '粒子の上端まで', 'ratio': f'粒子の高さの {self.value:g} 倍', 'nm': f'高さ {self.value:g} nm'}[self.mode]
+        return f'媒質 {mat}（{h}）'
+
+    def editor_spec(self, h):
+        """編集画面（iridis_app.array2d_model の 'medium'）の形。"""
+        return {'source': self.source, 'material': self.material if self.source == 'nk' else 'SiO2',
+                'n': self.n, 'k': self.k, 'height_mode': 'top' if self.mode == 'top' else 'nm', 'height_nm': float(h)}
 
 
 def max_period_nm(angles_deg, n_env, nk_sub_fn, lattice='square', side='both', wl_min_nm=380.0, wl_max_nm=780.0):
@@ -49,10 +80,14 @@ class Particles:
     kind = '2d'
 
     def __init__(self, material, shape='disk', lattice='square', pitch=(160.0, 400.0), diameter=(60.0, 300.0),
-                 height=(40.0, 300.0), gap_min=20.0, aspect_max=2.0, step=1.0, diffraction=None):
-        """diffraction: max_period_nm に渡す dict(angles_deg, n_env, nk_sub_fn, side, wl_min_nm)（周期の上限を決める）。"""
+                 height=(40.0, 300.0), gap_min=20.0, aspect_max=2.0, step=1.0, diffraction=None, medium=None):
+        """diffraction: max_period_nm に渡す dict(angles_deg, n_env, nk_sub_fn, side, wl_min_nm)（周期の上限を決める）。
+        medium: 粒子の周りを埋める媒質（Medium）。None なら周りは環境。"""
         self.name = 'mie_' + shape
-        self.material, self.materials, self.shape, self.lattice = material, (material,), shape, lattice
+        self.material, self.shape, self.lattice = material, shape, lattice
+        self.medium = medium
+        extra = (medium.material,) if medium is not None and medium.material not in (ENV_MATERIAL, SUBST_MATERIAL) else ()
+        self.materials = (material,) + tuple(m for m in extra if m != material)
         self.gap_min, self.aspect_max, self.step = float(gap_min), float(aspect_max), float(step)
         self.p_limit = max_period_nm(lattice=lattice, **diffraction) if diffraction else np.inf
         self.n_env = float(np.real(diffraction['n_env'])) if diffraction else 1.0
@@ -84,7 +119,14 @@ class Particles:
                        'disks': [{'material': self.material, 'cx_nm': 0.0, 'cy_nm': 0.0, 'radius_nm': D / 2}]}]
         else:
             layers = sphere_disk_layers(D / 2, self.material, level.n_slices)
+        hm = self.medium_height(H)
+        if hm > 0:
+            layers = fill_medium(layers, self.medium.material, hm)
         return {'pitch_nm': P, 'gamma_deg': 60.0 if self.lattice == 'hex' else 90.0, 'layers': layers}
+
+    def medium_height(self, particle_h):
+        """媒質の上面の高さ（媒質が無ければ 0）。"""
+        return self.medium.height_nm(particle_h) if self.medium is not None else 0.0
 
     def _values(self, x):
         P, D = float(x[0]), float(x[1])
@@ -95,13 +137,19 @@ class Particles:
 
     def describe(self, x):
         P, D, H = self._values(x)
+        hm = self.medium_height(H)
         dims = [['周期', P], ['直径', D], ['すき間', round(P - D, 6)]] + ([['高さ', H]] if self.shape == 'disk' else [])
         lyr = {'material': self.material, 'bg_material': ENV_MATERIAL, 'radius_nm': D / 2, 'cx_nm': 0.0, 'cy_nm': 0.0,
                'n_slices': 20}
         lyr.update({'type': 'disk', 'thickness_nm': H} if self.shape == 'disk' else {'type': 'sphere'})
-        return {'summary': f'{self.label}: 周期 {P:g}・直径 {D:g}' + (f'・高さ {H:g}' if self.shape == 'disk' else '') + ' nm'
-                           + ('（六方）' if self.lattice == 'hex' else '（正方）'),
-                'dims': dims, 'apply': {'mode': '2d', 'lattice': self.lattice, 'pitch_nm': P, 'array_layers': [lyr]}}
+        summary = (f'{self.label}: 周期 {P:g}・直径 {D:g}' + (f'・高さ {H:g}' if self.shape == 'disk' else '') + ' nm'
+                   + ('（六方）' if self.lattice == 'hex' else '（正方）'))
+        if self.medium is not None:
+            lyr['medium'] = self.medium.editor_spec(hm)
+            dims.append(['媒質の高さ', round(hm, 6)])
+            summary += f'・{self.medium.label()}'
+        return {'summary': summary, 'dims': dims,
+                'apply': {'mode': '2d', 'lattice': self.lattice, 'pitch_nm': P, 'array_layers': [lyr]}}
 
     def post(self, ctx, x, level):
         """周期を ±5% 動かしたときのピークの動きと、同じ体積の孤立した球の Mie 共鳴の波長。"""
@@ -118,7 +166,13 @@ class Particles:
                                    'ratio': float(np.mean(np.abs(slope))) if slope else None}
         v = np.pi * D ** 2 / 4 * H if self.shape == 'disk' else np.pi * D ** 3 / 6
         d_eq = (6 * v / np.pi) ** (1 / 3)
-        out['mie_sphere'] = dict(diameter_nm=float(d_eq), **mie.dipole_resonances(ctx.nk_fns[self.material], d_eq, self.n_env))
+        # 孤立した球の目安の周りの屈折率: 粒子が媒質に全部埋まっていれば媒質（550 nm の値）、そうでなければ環境
+        n_out = self.n_env
+        if self.medium is not None and self.medium_height(H) >= H - 1e-9:
+            fn = ctx.nk_sub_fn if self.medium.material == SUBST_MATERIAL else ctx.nk_fns[self.medium.material]
+            n_out = float(np.real(complex(fn(550.0))))
+        out['mie_sphere'] = dict(diameter_nm=float(d_eq), n_out=n_out,
+                                 **mie.dipole_resonances(ctx.nk_fns[self.material], d_eq, n_out))
         # 空気側に出る回折光（R_total − R0）。鏡面以外の方向に出る光で、見る向きによって色が変わる原因になる
         angles = list(ctx.target.angles)
         D_ = ctx.solve([self._geometry(P, D, H, level)], level, wl, angles, qty='diff')
