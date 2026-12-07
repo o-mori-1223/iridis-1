@@ -10,6 +10,12 @@ UI側の層仕様（top-first のリスト）:
                'infinite'(bool: 軸方向の周期いっぱい＝無限に長い棒), 'n_slices', 'cx_nm', 'cy_nm'}
                横に倒したシリンダー（高さ = 直径）
   pair   : {'type':'pair', 'a': <film|disk>, 'b': <film|disk>, 'n_pairs'}
+
+粒子の層（disk / sphere / hemisphere / hcylinder）は、周りを埋める媒質 'medium' を持てる:
+  {'source': 'none'|'nk'|'custom', 'material'（source='nk'。SUBST_MATERIAL も可）, 'n', 'k'（source='custom'）,
+   'height_mode': 'top'（粒子の上端まで）|'nm'（height_nm で指定）, 'height_nm'}
+高さは粒子の層の下端から媒質の上面まで。粒子より高ければ、粒子の上に媒質の平坦膜ができる。
+'medium' の無い層（古い記録・ペア繰り返しの円盤）は、bg_material を粒子と同じ高さの媒質として扱う（従来どおり）。
 """
 import functools
 import json
@@ -17,8 +23,9 @@ import json
 import numpy as np
 
 from RCWA2D import curved_multilayer
-from RCWA2D.material_spec import resolve_nk_fn
-from RCWA2D.rcwa_s4_array2d_backend import hcylinder_rect_layers, hemisphere_disk_layers, sphere_disk_layers
+from RCWA2D.material_spec import custom_material_name, resolve_nk_fn
+from RCWA2D.rcwa_s4_array2d_backend import (fill_medium, hcylinder_rect_layers, hemisphere_disk_layers,
+                                            sphere_disk_layers)
 from RCWA2D.structure_builder import ENV_MATERIAL, SUBST_MATERIAL, regions_to_layers_2d
 
 PREVIEW_PALETTE = ['#c0392b', '#2980b9', '#27ae60', '#f39c12', '#8e44ad',
@@ -81,12 +88,61 @@ def hcylinder_overlaps(sub, a1, a2):
     return False
 
 
-def layer_thickness_nm(sub):
+def particle_height_nm(sub):
+    """粒子そのもの（媒質の膜を除く）の高さ。平坦膜は厚さ。"""
     if sub['type'] in ('sphere', 'hcylinder'):
         return 2.0 * sub['radius_nm']
     if sub['type'] == 'hemisphere':
         return sub['radius_nm']
     return sub.get('thickness_nm', 0.0)
+
+
+def is_custom_material(name):
+    """custom_material_name で作った（数値として読める）材料名か。"""
+    if not isinstance(name, str) or name in (ENV_MATERIAL, SUBST_MATERIAL):
+        return False
+    try:
+        complex(name)
+    except ValueError:
+        return False
+    return True
+
+
+def material_label(name, subst_label=None):
+    """画面・凡例に出す材料の名前。"""
+    if name == ENV_MATERIAL:
+        return '環境と同じ'
+    if name == SUBST_MATERIAL:
+        return f'基板と同じ（{subst_label}）' if subst_label else '基板と同じ'
+    if is_custom_material(name):
+        c = complex(name)
+        return f'n={c.real:g}, k={c.imag:g}'
+    return name
+
+
+def medium_of(sub):
+    """粒子の層の周りの媒質 →（材料名, 高さ nm）。媒質が無ければ None。"""
+    if sub['type'] not in PARTICLE_TYPES:
+        return None
+    m = sub.get('medium')
+    if m is None:   # 従来の「この層の背景材質」= 粒子と同じ高さまでの媒質
+        bg = sub.get('bg_material', ENV_MATERIAL)
+        return None if bg == ENV_MATERIAL else (bg, particle_height_nm(sub))
+    src = m.get('source', 'none')
+    if src == 'none':
+        return None
+    h = particle_height_nm(sub) if m.get('height_mode', 'top') == 'top' else float(m.get('height_nm') or 0.0)
+    if h <= 0.0:
+        return None
+    name = custom_material_name(m.get('n', 1.0), m.get('k', 0.0)) if src == 'custom' else m['material']
+    return name, h
+
+
+def layer_thickness_nm(sub):
+    """層の高さ。媒質が粒子より高ければ、媒質の上面まで。"""
+    h = particle_height_nm(sub)
+    med = medium_of(sub)
+    return max(h, med[1]) if med else h
 
 
 def _register_nk(name, nk_fn_map):
@@ -105,33 +161,34 @@ def _append_backend_layers(sub, layers, nk_fn_map, lattice=None):
         return
     cx, cy = float(sub.get('cx_nm', 0.0)), float(sub.get('cy_nm', 0.0))
     if sub['type'] == 'disk':
-        layers.append({
-            'thickness_nm': float(sub['thickness_nm']), 'bg_material': sub['bg_material'],
+        part = [{
+            'thickness_nm': float(sub['thickness_nm']), 'bg_material': ENV_MATERIAL,
             'disks': [{'material': sub['material'], 'cx_nm': cx, 'cy_nm': cy,
                        'radius_nm': float(sub['radius_nm'])}],
-        })
+        }]
     elif sub['type'] == 'hcylinder':   # staircase近似（矩形）。原点中心で返すのでずらす
         if sub.get('infinite') and lattice is None:
             raise ValueError("無限に長い棒には格子ベクトルが必要です")
         length = hcylinder_length_nm(sub, *lattice) if lattice is not None else float(sub['length_nm'])
-        cyl_layers = hcylinder_rect_layers(float(sub['radius_nm']), length, sub['axis'], sub['material'],
-                                           int(sub['n_slices']), bg_material=sub['bg_material'])
-        for L in cyl_layers:
+        part = hcylinder_rect_layers(float(sub['radius_nm']), length, sub['axis'], sub['material'],
+                                     int(sub['n_slices']), bg_material=ENV_MATERIAL)
+        for L in part:
             for r in L['rects']:
                 r['cx_nm'] += cx
                 r['cy_nm'] += cy
-        layers.extend(cyl_layers)
     else:  # sphere / hemisphere（staircase近似。常に原点中心で返すので必要ならずらす）
         slicer = sphere_disk_layers if sub['type'] == 'sphere' else hemisphere_disk_layers
-        sph_layers = slicer(float(sub['radius_nm']), sub['material'], int(sub['n_slices']),
-                            bg_material=sub['bg_material'])
-        for L in sph_layers:
+        part = slicer(float(sub['radius_nm']), sub['material'], int(sub['n_slices']), bg_material=ENV_MATERIAL)
+        for L in part:
             for d in L['disks']:
                 d['cx_nm'] += cx
                 d['cy_nm'] += cy
-        layers.extend(sph_layers)
+    med = medium_of(sub)   # 周りの媒質（無ければ背景は環境のまま）
+    if med is not None:
+        part = fill_medium(part, *med)
+        _register_nk(med[0], nk_fn_map)
+    layers.extend(part)
     _register_nk(sub['material'], nk_fn_map)
-    _register_nk(sub['bg_material'], nk_fn_map)
 
 
 def _recipe_key(recipe):
@@ -209,6 +266,11 @@ def preview_color_map(array_layers, step_film=()):
     for lyr in array_layers:
         for sub in expand_layer_spec(lyr):
             mats.append(sub['material'])
+    for lyr in array_layers:   # 周りの媒質（粒子の材料のあとに色を割り当てる）
+        for sub in expand_layer_spec(lyr):
+            med = medium_of(sub)
+            if med is not None and med[0] not in (ENV_MATERIAL, SUBST_MATERIAL):
+                mats.append(med[0])
     for fl in step_film:
         mats += [fl['mat_a'], fl['mat_b']] if fl.get('type') == 'pair' else [fl.get('material')]
     mats = [m for m in dict.fromkeys(mats) if m]
@@ -216,17 +278,22 @@ def preview_color_map(array_layers, step_film=()):
 
 
 def _sub_label(s):
-    mat = '基板' if s['material'] == SUBST_MATERIAL else s['material']
+    mat = '基板' if s['material'] == SUBST_MATERIAL else material_label(s['material'])
     if s['type'] == 'film':
         return f"{mat}膜{s['thickness_nm']:.0f}nm"
     if s['type'] == 'disk':
-        return f"{mat}円盤r{s['radius_nm']:.0f}/h{s['thickness_nm']:.0f}"
-    if s['type'] == 'hemisphere':
-        return f"{mat}半球r{s['radius_nm']:.0f}"
-    if s['type'] == 'hcylinder':
+        lbl = f"{mat}円盤r{s['radius_nm']:.0f}/h{s['thickness_nm']:.0f}"
+    elif s['type'] == 'hemisphere':
+        lbl = f"{mat}半球r{s['radius_nm']:.0f}"
+    elif s['type'] == 'hcylinder':
         length = '∞' if s.get('infinite') else f"{s['length_nm']:.0f}"
-        return f"{mat}横倒しシリンダー{s['axis']}軸r{s['radius_nm']:.0f}/L{length}"
-    return f"{mat}球r{s['radius_nm']:.0f}"
+        lbl = f"{mat}横倒しシリンダー{s['axis']}軸r{s['radius_nm']:.0f}/L{length}"
+    else:
+        lbl = f"{mat}球r{s['radius_nm']:.0f}"
+    med = medium_of(s) if s.get('medium') else None   # 従来の背景材質だけの層は、題名を今までどおりにする
+    if med is not None:
+        lbl += f"（媒質{material_label(med[0])}・h{med[1]:.0f}）"
+    return lbl
 
 
 def stack_label(array_layers):

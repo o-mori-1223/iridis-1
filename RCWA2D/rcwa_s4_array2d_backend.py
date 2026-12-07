@@ -506,6 +506,28 @@ def calc_array_rcwa_s4_angle_sweep(wl_nm_ar, theta_rad_ar, phi_rad, pitch_x_um, 
                 n_computed=n_computed)
 
 
+def fill_medium(layers, medium, height_nm, tol_nm=1e-6):
+    """粒子 1 個分の層（top-first）の周りを、下から height_nm まで medium で埋めた layers を返す。
+    媒質の上面がある層は 2 つに分ける（粒子の断面は同じなので、階段近似の形は変わらない）。それより上の層の
+    背景は環境。媒質の上面が粒子より高ければ、粒子の上に媒質の平坦膜を足す。元の layers は変えない。
+    tol_nm は浮動小数点の誤差だけを吸収する幅（分割数が多いとスライスはとても薄くなるので、大きくしない）。"""
+    import copy
+    out, z = [], 0.0
+    for L in reversed(layers):   # 基板側から
+        lo, hi = z, z + L['thickness_nm']
+        if hi <= height_nm + tol_nm:
+            out.append(dict(copy.deepcopy(L), bg_material=medium))
+        elif lo >= height_nm - tol_nm:
+            out.append(dict(copy.deepcopy(L), bg_material=ENV_MATERIAL))
+        else:
+            out.append(dict(copy.deepcopy(L), thickness_nm=height_nm - lo, bg_material=medium))
+            out.append(dict(copy.deepcopy(L), thickness_nm=hi - height_nm, bg_material=ENV_MATERIAL))
+        z = hi
+    if height_nm > z + tol_nm:
+        out.append({'thickness_nm': height_nm - z, 'bg_material': medium, 'disks': []})
+    return out[::-1]
+
+
 def sphere_disk_layers(radius_nm, material, n_slices, bg_material=ENV_MATERIAL):
     """球（基板表面z=0に1点で接し、中心がz=radius_nmにある配置）を、
     z方向にn_slices枚の薄い円盤（各層内は断面が変化しないstaircase近似）で

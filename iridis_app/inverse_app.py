@@ -51,7 +51,9 @@ _DEFAULTS = {'inv_kind': 'color', 'inv_ignore_l': False, 'inv_agg': 'mean', 'inv
              'inv_co_n': (3, 5),
              'inv_mie_mats': ['cSi_Green2008'], 'inv_mie_shape': 'disk', 'inv_mie_lattice': 'square', 'inv_mie_p': (100, 400),
              'inv_mie_d': (50, 300), 'inv_mie_h': (40, 300), 'inv_mie_gap': 20.0, 'inv_mie_aspect': 2.0,
-             'inv_mie_side': 'none', 'inv_mie_wl': 380.0}
+             'inv_mie_side': 'none', 'inv_mie_wl': 380.0,
+             'inv_mie_med_src': 'none', 'inv_mie_med_mat': 'SiO2', 'inv_mie_med_n': 1.45, 'inv_mie_med_k': 0.0,
+             'inv_mie_med_hm': 'top', 'inv_mie_med_ratio': 0.5, 'inv_mie_med_h': 200.0}
 for _th, _on, _hex in _COLOR_ANGLES:
     _DEFAULTS.update({f'inv_use_{int(_th)}': _on, f'inv_hex_{int(_th)}': _hex})
 
@@ -582,8 +584,11 @@ def render_results(res, result_key, nk_subst_fn, n_env):
             st.info(t)
         ms = cand['mie_sphere']
         f = lambda v: f'{v:.0f} nm' if v else '範囲外'
+        n_out = ms.get('n_out', res['n_env'])
         st.caption(f'参考（Mie 理論）: 同じ体積の孤立した球（直径 {ms["diameter_nm"]:.0f} nm）の共鳴は、磁気双極子 {f(ms["magnetic"])}・'
-                   f'電気双極子 {f(ms["electric"])}。', help='まわりは環境と同じ媒質。配列では基板・隣の粒子・形の違いで波長がずれる。')
+                   f'電気双極子 {f(ms["electric"])}。',
+                   help=f'まわりの屈折率は {n_out:g}（粒子が媒質に全部埋まっていれば媒質の 550 nm の値、そうでなければ環境）。'
+                        '配列では基板・隣の粒子・形の違い・一部だけ埋まっていることで波長がずれる。')
     dif = cand.get('diffraction')
     if dif:
         parts = '、'.join(f'{a:g}° で {100 * m:.0f}%（{w:.0f} nm）' if m >= 0.005 else f'{a:g}° でなし'

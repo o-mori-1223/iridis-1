@@ -5,7 +5,8 @@ import streamlit as st
 
 from RCWA2D.structure_builder import ENV_MATERIAL, SUBST_MATERIAL
 
-from .array2d_model import hcylinder_footprint_nm, hcylinder_overlaps, layer_thickness_nm
+from .array2d_model import (hcylinder_footprint_nm, hcylinder_overlaps, layer_thickness_nm, medium_of,
+                            particle_height_nm)
 
 _SUBST_SAME_LABEL = '基板と同じ'
 _ENV_SAME_LABEL = '環境と同じ'
@@ -27,6 +28,75 @@ def material_selectbox(nk_namelist, label, cur_value, key, allow_env_same=False,
     sel = st.selectbox(label, options, index=options.index(cur_label) if cur_label in options else 0,
                        key=key, help=help)
     return next((sentinel for lbl, sentinel in extra if sel == lbl), sel)
+
+
+_MEDIUM_SOURCE = {'none': 'なし（環境）', 'nk': 'nk ファイル', 'custom': 'n, k を入力'}
+_MEDIUM_HEIGHT = {'top': '粒子の上端まで', 'nm': '高さを指定'}
+_PART_NAME = {'disk': '円盤', 'sphere': '球', 'hemisphere': '半球', 'hcylinder': 'シリンダー'}
+
+
+def default_medium(nk_namelist, bg_material=ENV_MATERIAL):
+    """新しい層・古い層（背景材質だけを持つ）の媒質。背景材質は、粒子の上端までの媒質として読み替える。"""
+    env = bg_material == ENV_MATERIAL
+    return {'source': 'none' if env else 'nk', 'material': _default(nk_namelist, 'SiO2') if env else bg_material,
+            'n': 1.45, 'k': 0.0, 'height_mode': 'top', 'height_nm': None}
+
+
+def _set_half_height(lid, half):
+    """「粒子の半分」ボタン: 高さを指定にして、粒子の高さの半分を入れる（入力欄が作られる前に値を書く）。"""
+    st.session_state[f'al_med_hm_{lid}'] = 'nm'
+    st.session_state[f'al_med_h_{lid}'] = float(half)
+
+
+def _render_medium(lyr, nk_namelist):
+    """粒子の層の「周りの媒質」（材料と高さ）。lyr['medium'] を書き換える。"""
+    lid = lyr['id']
+    if 'medium' not in lyr:
+        lyr['medium'] = default_medium(nk_namelist, lyr.get('bg_material', ENV_MATERIAL))
+    lyr['bg_material'] = ENV_MATERIAL   # 背景は medium で決める（古い値が残らないように）
+    m = lyr['medium']
+    ph = particle_height_nm(lyr)
+    part = _PART_NAME[lyr['type']]
+    if m.get('height_nm') is None:   # 指定に切り替えたときの初期値 = 粒子の上端
+        m['height_nm'] = float(ph)
+    st.markdown('**周りの媒質**',
+                help=f'{part}の周りを、層の下端（{part}が下の層に接する面）から指定の高さまで媒質で埋める。'
+                     f'高さが{part}より高ければ、{part}の上を媒質の膜が覆う。')
+    c1, c2, c3 = st.columns([2, 2, 2])
+    with c1:
+        m['source'] = st.segmented_control('媒質の材料', list(_MEDIUM_SOURCE), format_func=_MEDIUM_SOURCE.get,
+                                           default=m.get('source', 'none'), required=True, key=f'al_med_src_{lid}')
+    if m['source'] == 'none':
+        return
+    with c2:
+        if m['source'] == 'nk':
+            m['material'] = material_selectbox(nk_namelist, '媒質の材質', m.get('material', ''), f'al_med_mat_{lid}')
+        else:
+            n1, n2 = st.columns(2)
+            with n1:
+                m['n'] = st.number_input('媒質 n', 1.0, 10.0, float(m.get('n', 1.45)), 0.01, key=f'al_med_n_{lid}')
+            with n2:
+                m['k'] = st.number_input('媒質 k', 0.0, 10.0, float(m.get('k', 0.0)), 0.001, format='%.3f',
+                                         key=f'al_med_k_{lid}', help='吸収。0 なら透明。波長によって変わる値は、'
+                                                                     'サイドバーの「材料を追加」で nk ファイルにしてから選ぶ。')
+    with c3:
+        m['height_mode'] = st.segmented_control('媒質の高さ', list(_MEDIUM_HEIGHT), format_func=_MEDIUM_HEIGHT.get,
+                                                default=m.get('height_mode', 'top'), required=True,
+                                                key=f'al_med_hm_{lid}')
+        if m['height_mode'] == 'nm':
+            m['height_nm'] = st.number_input('媒質の高さ h [nm]', 0.0, 5000.0, float(m['height_nm']), 1.0,
+                                             key=f'al_med_h_{lid}', help='層の下端から媒質の上面までの距離。')
+        st.button(f'{part}の半分', key=f'al_med_half_{lid}', on_click=_set_half_height, args=(lid, ph / 2.0))
+    name, h = medium_of(lyr) or (None, 0.0)
+    if name is None:
+        st.caption('高さが 0 なので、媒質はありません。')
+    elif h > ph + 1e-6:
+        st.caption(f'{part}の上端（{ph:.0f} nm）より {h - ph:.0f} nm 高いので、{part}の上に厚さ {h - ph:.0f} nm の'
+                   f'媒質の膜ができます。')
+    elif h < ph - 1e-6:
+        st.caption(f'{part}の高さ {ph:.0f} nm のうち、下から {h:.0f} nm が媒質に埋まります。')
+    else:
+        st.caption(f'{part}の上端（{ph:.0f} nm）まで埋まります。')
 
 
 def _radius_warning(radius_nm, nn_dist_nm):
@@ -78,14 +148,10 @@ def _render_sub_layer_fields(sub, key_prefix, nk_namelist, nn_dist_nm):
 def _render_hcylinder(lyr, nk_namelist, a1, a2):
     """横倒しシリンダー（軸が x/y 方向、高さ = 直径）の編集ウィジェット。"""
     lid = lyr['id']
-    gc1, gc2, gc3 = st.columns(3)
+    gc1, gc2 = st.columns(2)
     with gc1:
         lyr['material'] = material_selectbox(nk_namelist, '材質', lyr.get('material', ''), f'al_mat_{lid}')
     with gc2:
-        lyr['bg_material'] = material_selectbox(
-            nk_namelist, 'この層の背景材質', lyr.get('bg_material', ENV_MATERIAL), f'al_bg_{lid}',
-            allow_env_same=True, help='シリンダーの周り（同じ高さでシリンダーが占めない領域）の材質。')
-    with gc3:
         lyr['radius_nm'] = st.number_input('半径 [nm]', 5.0, 2000.0, lyr.get('radius_nm', 100.0), 5.0,
                                            key=f'al_r_{lid}')
     rect_lattice = abs(float(a2[0])) < 1e-6
@@ -104,7 +170,7 @@ def _render_hcylinder(lyr, nk_namelist, a1, a2):
     with hc3:
         lyr['length_nm'] = st.number_input('長さ [nm]', 5.0, 1e5, lyr.get('length_nm', 400.0), 5.0,
                                            key=f'al_len_{lid}', disabled=lyr['infinite'])
-    lyr['thickness_nm'] = layer_thickness_nm(lyr)
+    lyr['thickness_nm'] = particle_height_nm(lyr)
     lyr['n_slices'] = st.number_input(
         'staircase分割数 n_slices', 2, 200, lyr.get('n_slices', 20), 2, key=f'al_ns_{lid}',
         help='断面の円を z 方向に n_slices 枚の薄い長方形で近似する（球と同じ中点則）。'
@@ -122,6 +188,7 @@ def _render_hcylinder(lyr, nk_namelist, a1, a2):
         st.error("シリンダーが隣の周期像と重なります（直径または長さが周期より大きい）。重なった構造は正しく"
                  "計算できません。半径・長さを小さくするか周期を広げてください（端をつなげたい場合は"
                  "「周期いっぱい」を使う）。")
+    _render_medium(lyr, nk_namelist)
 
 
 def _render_layer(lyr, nk_namelist, nn_dist_nm, a1, a2):
@@ -145,24 +212,18 @@ def _render_layer(lyr, nk_namelist, nn_dist_nm, a1, a2):
         pair_th = layer_thickness_nm(lyr['a']) + layer_thickness_nm(lyr['b'])
         st.caption(f"1ペアの厚さ = {pair_th:.0f} nm × {int(lyr['n_pairs'])}回"
                    f" = 合計 {pair_th * lyr['n_pairs']:.0f} nm")
-    else:  # disk / sphere
-        gc1, gc2, gc3 = st.columns(3)
+    else:  # disk / sphere / hemisphere
+        gc1, gc2 = st.columns(2)
         with gc1:
             lyr['material'] = material_selectbox(nk_namelist, '粒子材質', lyr.get('material', ''), f'al_mat_{lid}')
         with gc2:
-            lyr['bg_material'] = material_selectbox(
-                nk_namelist, 'この層の背景材質', lyr.get('bg_material', ENV_MATERIAL), f'al_bg_{lid}',
-                allow_env_same=True,
-                help='粒子の周囲（同じ層内で粒子が占めない領域）の材質。'
-                     '「環境と同じ」なら一番上の環境設定と同じ屈折率を使う。')
-        with gc3:
             lyr['radius_nm'] = st.number_input(
                 '半径 [nm]', 5.0, 2000.0, lyr.get('radius_nm', 150.0), 5.0, key=f'al_r_{lid}')
         if lyr['type'] == 'disk':
             lyr['thickness_nm'] = st.number_input(
                 '高さ [nm]', 1.0, 2000.0, lyr.get('thickness_nm', 100.0), 1.0, key=f'al_th_{lid}')
         else:
-            lyr['thickness_nm'] = layer_thickness_nm(lyr)
+            lyr['thickness_nm'] = particle_height_nm(lyr)
             if lyr['type'] == 'sphere':
                 st.caption(f"球の高さ（直径） = {lyr['thickness_nm']:.0f} nm（半径から自動計算）")
             else:
@@ -182,6 +243,7 @@ def _render_layer(lyr, nk_namelist, nn_dist_nm, a1, a2):
             lyr['cy_nm'] = st.number_input(
                 '位置 y [nm]', -1e6, 1e6, lyr.get('cy_nm', 0.0), 1.0, key=f'al_cy_{lid}')
         _radius_warning(lyr['radius_nm'], nn_dist_nm)
+        _render_medium(lyr, nk_namelist)
 
 
 def _new_array_layer(kind, nk_namelist):

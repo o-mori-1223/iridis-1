@@ -87,6 +87,12 @@ def save_nk(name, d, source='', nk_dir=None):
     return path
 
 
+def custom_material_name(n, k):
+    """n, k を数値で入れた材料の名前（"1.45+0j" の形）。resolve_nk_fn がこの文字列を一定の n+ik に変換する。
+    nk ファイルの名前は英数字・_・- だけなので（save_nk）、ファイル名と重ならない。"""
+    return f"{float(n):.6g}+{float(k):.6g}j"
+
+
 def resolve_nk_fn(spec, nk_dir=None):
     """`spec`を`wl_nm -> complex`の関数に解決する。
 
