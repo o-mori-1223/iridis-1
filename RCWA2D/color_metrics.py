@@ -14,8 +14,9 @@ _CMFS = colour.MSDS_CMFS['CIE 1931 2 Degree Standard Observer']
 _D65 = colour.SDS_ILLUMINANTS['D65']
 _W = np.asarray(_CMFS[CIE_WL], float) * np.asarray(_D65[CIE_WL], float)[:, None]   # [波長, XYZ]
 _K = 100.0 / _W[:, 1].sum()
-# Lab の白色点。sRGB の白（D65）と揃えるため、色度座標から求めた標準の値を使う
-WHITE_XYZ = colour.xy_to_XYZ(colour.CCS_ILLUMINANTS['CIE 1931 2 Degree Standard Observer']['D65']) * 100.0
+# Lab の白色点。D65・2° 観測者の標準の値（ASTM E308 など、論文で最もよく使われる値）。
+# D65 の色度座標 (0.3127, 0.3290) から求めた値（95.0456, 100, 108.9058）とは ΔE₀₀ で 0.01 程度しか違わない
+WHITE_XYZ = np.array([95.047, 100.0, 108.883])
 
 
 def to_cie_grid(wl_nm, values):

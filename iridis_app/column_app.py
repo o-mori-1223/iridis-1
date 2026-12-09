@@ -10,20 +10,24 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from RCWA2D import color_eval as ce
 from RCWA2D.color_display import render_gsolver_style_display
 from RCWA2D.gsolver_export import layers_to_gsolver_text, DEFAULT_NAME_MAP
 from RCWA2D.rcwa_s4_backend import HAVE_S4
 from RCWA2D.structure_builder import (
-    ENV_MATERIAL, SUBST_MATERIAL, columns_to_layers, expand_graded_columns,
+    SUBST_MATERIAL, columns_to_layers, expand_graded_columns,
 )
 
-from .column_calc import calc_1d, layers_cache_key
+from .color_eval_sources import COMPONENT_1D, make_design, spectra_1d_single, spectra_1d_sweep
+from .color_eval_ui import render_panel
+from .column_calc import calc_1d, component_1d, film_material_names, layers_cache_key
 from .column_editor import render_column_builder
 from .column_figures import create_structure_figure, create_crosssection_fig, get_structure_breakdown_df
+from . import color_robust
 from .inverse_app import TAB_INVERSE, render_inverse_tab
 from .materials_ui import render_add_material
 from .common import (TAB_PREVIEW, TAB_RESULT, TAB_STRUCT, build_nk_fn_map, convert_df, fixed_action_bar_css,
-                     get_nk_list, main_tabs, make_nk_fn, pol_switch, pol_view, POL_NAME, show_result_tab,
+                     get_nk_list, main_tabs, make_nk_fn, pol_switch, pol_view, POL_NAME, s4_busy, show_result_tab,
                      stop_if_no_s4)
 from .records import to_jsonable
 from .records_ui import consume_autorun, render_restore_notice, render_save_panel
@@ -55,18 +59,6 @@ def _structure_figures(fi):
         'structure': create_structure_figure(fi['layers'], fi['pitch_nm'], fi['subst'], col_widths=fi['col_widths']),
         'cross_section': create_crosssection_fig(fi['layers'], fi['pitch_nm'], col_widths=fi['col_widths'], n_repeats=2),
     }
-
-
-def _film_material_names(columns):
-    names = []
-    for col in columns:
-        for fl in col['film_layers']:
-            ft = fl.get('type', 'simple')
-            if ft in ('simple', 'taper'):
-                names.append(fl.get('material', ''))
-            elif ft == 'pair':
-                names += [fl.get('mat_a', ''), fl.get('mat_b', '')]
-    return [m for m in names if m and m not in (ENV_MATERIAL, SUBST_MATERIAL)]
 
 
 def render_column_app():
@@ -119,10 +111,10 @@ def render_column_app():
         if _custom_subst:
             _sc1, _sc2 = st.columns(2)
             with _sc1:
-                _subst_n = st.number_input('基板 n', 0.0, 20.0,
+                st.number_input('基板 n', 0.0, 20.0,
                     st.session_state.get('subst_n_custom', 3.0), 0.01, format='%5.3f', key='subst_n_custom')
             with _sc2:
-                _subst_k = st.number_input('基板 k', 0.0, 20.0,
+                st.number_input('基板 k', 0.0, 20.0,
                     st.session_state.get('subst_k_custom', 4.0), 0.01, format='%5.3f', key='subst_k_custom',
                     help='n, k は全波長で同じ定数として使う。')
         render_add_material()
@@ -239,7 +231,7 @@ def render_column_app():
     # Spectrum / RCWA
     # ================================================================
     with t_res:
-        nk_fn_map = build_nk_fn_map(_film_material_names(columns))
+        nk_fn_map = build_nk_fn_map(film_material_names(columns))
 
         wl_nm_ar   = np.linspace(wl_min, wl_max, wl_n, dtype=float)
         idex_0     = norder // 2
@@ -258,10 +250,6 @@ def render_column_app():
                 'Order for colorimetry / CSV / 3D surface', order_list,
                 index=order_list.index(0), format_func=_order_label, key='repr_order')
 
-        _nonzero_idx = [_idx_for_order(m) for m in order_list if m != 0]
-
-        def _diff_sum(ir):
-            return np.clip(ir[:, _nonzero_idx].sum(axis=1), 0, 1) if _nonzero_idx else np.zeros(ir.shape[0])
 
         # ---- 計算コントロール（RCWA計算は「計算」ボタンを押した時のみ実行し、
         # 構造やパラメータのウィジェット操作だけでは自動再計算しない） ----
@@ -317,30 +305,18 @@ def render_column_app():
             res = _solve(list(angle_ar) + (_SWATCH_THETAS if show_swatches else []))
             prog.empty()
 
-            idx_repr = _idx_for_order(repr_order)
             sweep = [res[float(a)] for a in angle_ar]
-            swatch = {k: [] for k in ('Rp_single', 'Rs_single', 'Rp_diff', 'Rs_diff', 'Rp_total', 'Rs_total')}
-            if show_swatches:
-                for a in _SWATCH_THETAS:
-                    s_irp, _, s_irs, _ = res[float(a)]
-                    swatch['Rp_single'].append(s_irp[:, idx_repr].tolist())
-                    swatch['Rs_single'].append(s_irs[:, idx_repr].tolist())
-                    swatch['Rp_diff'].append(_diff_sum(s_irp).tolist())
-                    swatch['Rs_diff'].append(_diff_sum(s_irs).tolist())
-                    swatch['Rp_total'].append(np.clip(s_irp.sum(axis=1), 0, 1).tolist())
-                    swatch['Rs_total'].append(np.clip(s_irs.sum(axis=1), 0, 1).tolist())
-
-            return {
-                'mode': 'sweep', 'angle_ar': angle_ar, 'repr_order': repr_order,
-                'show_swatches': show_swatches,
-                'Rp2d': np.array([r[0][:, idx_repr] for r in sweep]),
-                'Rs2d': np.array([r[2][:, idx_repr] for r in sweep]),
-                'Rp_diff_2d': np.array([_diff_sum(r[0]) for r in sweep]),
-                'Rs_diff_2d': np.array([_diff_sum(r[2]) for r in sweep]),
-                'Rp_total_2d': np.array([np.clip(r[0].sum(axis=1), 0, 1) for r in sweep]),
-                'Rs_total_2d': np.array([np.clip(r[2].sum(axis=1), 0, 1) for r in sweep]),
-                'swatch_thetas': _SWATCH_THETAS, 'swatch': swatch,
-            }
+            out = {'mode': 'sweep', 'angle_ar': angle_ar, 'repr_order': repr_order, 'show_swatches': show_swatches,
+                   'swatch_thetas': _SWATCH_THETAS}
+            # 光の成分（指定次数・0 次以外・全次数）ごとに、掃引の全角度と色見本の 0/30/60°
+            swatch = {}
+            for suffix, key in (('single', '{}2d'), ('diff', '{}_diff_2d'), ('total', '{}_total_2d')):
+                for q, i in (('Rp', 0), ('Rs', 2)):   # calc_1d の (irp, itp, irs, its) の位置
+                    out[key.format(q)] = np.array([component_1d(r[i], norder, suffix, repr_order) for r in sweep])
+                    swatch[f'{q}_{suffix}'] = ([component_1d(res[float(a)][i], norder, suffix, repr_order).tolist()
+                                                for a in _SWATCH_THETAS] if show_swatches else [])
+            out['swatch'] = swatch
+            return out
 
         def _record_snapshot():
             """解析記録用に、計算した時点の条件を JSON にできる形で写し取る。"""
@@ -367,7 +343,7 @@ def render_column_app():
             subst = f'n={st.session_state.get("subst_n_custom")}+{st.session_state.get("subst_k_custom")}i' if custom else nk_subst_name
             text = (f'ピッチ {pitch_nm:g} nm, 列 {len(columns)} 本（{len(layers)} 層）, 基板 {subst}, 環境 n={n_env:g}, '
                     f'{theta}, λ={wl_min:g}〜{wl_max:g} nm（{wl_n} 点）, NumBasis {norder}')
-            materials = list(_film_material_names(columns)) + ([] if custom else [nk_subst_name])
+            materials = list(film_material_names(columns)) + ([] if custom else [nk_subst_name])
             return {'params': params, 'text': text, 'materials': [m for m in materials if isinstance(m, str)],
                     'default_title': f'1D ピッチ {pitch_nm:g} nm・列 {len(columns)} 本', 'norder': norder,
                     'repr_order': repr_order,
@@ -416,7 +392,7 @@ def render_column_app():
             inc_angle = result['inc_angle']
             Rp = irp[:, _idx_for_order(repr_order)]
             Rs = irs[:, _idx_for_order(repr_order)]
-            Rp_diff, Rs_diff = _diff_sum(irp), _diff_sum(irs)
+            Rp_diff, Rs_diff = (component_1d(ir, norder, 'diff') for ir in (irp, irs))
 
             disp_pol1 = pol_switch('disp_pol_single', ('Ravg', 'Rs', 'Rp', 'all'),
                                    dict(POL_NAME, all='3 つとも'))
@@ -507,6 +483,28 @@ def render_column_app():
                                     'ふつうの照明（偏光していない光）で見える色。(Rs+Rp)/2 から計算。'
                                     if key == 'cpRavg' else None)
                     st.write('XYZ', XYZ)
+                    if not ce.in_gamut(XYZ, 'srgb'):
+                        st.caption('⚠ 色域外（sRGB に入りきらないので切り捨てて表示）')
+
+        # ================================================================
+        # 発色の評価（L*C*h・ΔE₀₀・角度安定性・色純度・スペクトルの形・判定）
+        # ================================================================
+        st.divider()
+        _comp = suffix if result['mode'] == 'sweep' else 'single'
+        _spectra = (spectra_1d_sweep(result, _comp) if result['mode'] == 'sweep'
+                    else spectra_1d_single(inc_angle, Rs, Rp))
+        _rec = cache.get('record') or {}
+        _comp_label = COMPONENT_1D[_comp] + (f' (m={_order_label(repr_order)})' if _comp == 'single' else '')
+        # 寸法のばらつき: 計算した時点の条件（cache['record']）から組み直す。単一角度の指定次数は画面の次数
+        _rb_repr = result.get('repr_order', repr_order)
+        _robust = color_robust.panel_spec(
+            '1d', f"{cache['calc_id']}_{_comp}_{_rb_repr}",
+            lambda: color_robust.ctx_from_params('1d', _rec.get('params'), dict(result, wl_nm=wl_nm_ar), _comp,
+                                                 repr_order=_rb_repr),
+            busy=s4_busy('inv_job_1d'))
+        render_panel(make_design(_rec.get('default_title', '1D'), wl_nm_ar, _spectra, structure=_rec.get('text', ''),
+                                 materials='、'.join(_rec.get('materials', [])), source='計算結果（1D）',
+                                 component=_comp_label), '1d', robust=_robust)
 
         # ================================================================
         # CSV Download
@@ -553,10 +551,15 @@ def render_column_app():
         # ================================================================
         snap = cache.get('record')
         if snap:
+            _rec_repr = result.get('repr_order', snap['repr_order'])
+            # 発色の評価で計算した寸法のばらつき（記録の次数のものだけ。{光の成分: 結果}）
+            _rob = {k.rsplit('_', 1)[0]: v for k, v in
+                    color_robust.saved_for(st.session_state.get('ce_robust'), f"{cache['calc_id']}_").items()
+                    if k.rsplit('_', 1)[1] == str(_rec_repr)}
             render_save_panel('1d', {
                 'params': snap['params'], 'materials': snap['materials'], 'default_title': snap['default_title'],
-                'result': dict(result, wl_nm=cache['wl_nm_ar'], norder=snap['norder'],
-                               repr_order=result.get('repr_order', snap['repr_order'])),
+                'result': dict(result, wl_nm=cache['wl_nm_ar'], norder=snap['norder'], repr_order=_rec_repr,
+                               **({'color_robust': _rob} if _rob else {})),
                 'summary': {'text': snap['text'], 'angle_mode': result['mode']},
                 'elapsed_s': cache['elapsed_s'], 'calc_id': cache['calc_id'], 'calc_time': cache['calc_time'],
                 'figures_fn': lambda: _structure_figures(snap['fig_inputs']),

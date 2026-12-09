@@ -1,6 +1,6 @@
 <!-- Ported, near-verbatim from ../Gsolver'S COLOR.html (the standalone paste-and-view tool).
      Keep this file diffable against that source: everything up to the bootstrap block at the
-     bottom is copied unchanged except three deliberate, commented deviations (search "DEVIATION").
+     bottom is copied unchanged except four deliberate, commented deviations (search "DEVIATION").
      Input-side UI (drag-drop, one-angle-at-a-time paste grid, CSV parsing) is intentionally
      dropped -- data arrives pre-computed from Python via the __KOUMYOU_INJECTED_JSON__ placeholder
      substituted by RCWA2D/color_display.py. -->
@@ -81,6 +81,7 @@
   }
   .swatch-hex:hover { color: var(--text-primary); }
   .swatch-rgb { font-size: 0.68rem; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+  .swatch-oog { margin-top: 3px; font-size: 0.68rem; font-weight: 700; color: #8a5300; background: #fff3df; border-radius: 4px; padding: 0 6px; }
   .copied { color: var(--accent) !important; }
 
   h2 { font-size: 1.0rem; margin: 0 0 4px; }
@@ -257,6 +258,17 @@ function xyzToSRGB([X, Y, Z]) {
   return { r: to255(r), g: to255(g), b: to255(b) };
 }
 
+// DEVIATION 4: mark swatches whose colour lies outside the sRGB gamut (some linear R/G/B < 0 or > 1
+// before clipping), so a clipped swatch is not mistaken for the true colour. Same rule and tolerance
+// as RCWA2D/color_eval.py (GAMUT_TOL).
+function outOfGamut([X, Y, Z]) {
+  X /= 100; Y /= 100; Z /= 100;
+  const lin = [ 3.2406 * X - 1.5372 * Y - 0.4986 * Z,
+               -0.9689 * X + 1.8758 * Y + 0.0415 * Z,
+                0.0557 * X - 0.2040 * Y + 1.0570 * Z];
+  return lin.some(v => v < -1e-4 || v > 1 + 1e-4);
+}
+
 function rgbToHex({ r, g, b }) {
   return "#" + [r, g, b].map(v => v.toString(16).padStart(2, "0")).join("");
 }
@@ -360,12 +372,14 @@ function renderSwatches(matrix) {
     }
 
     const { hex, rgb } = result;
+    const oog = outOfGamut(result.XYZ);   // DEVIATION 4 (see outOfGamut)
     item.innerHTML = `
       <div class="swatch-angle">${target}°</div>
       <div class="swatch-box" style="background:${hex}"></div>
       <div class="swatch-cap">
         <div class="swatch-hex" title="クリックでコピー">${hex}</div>
         <div class="swatch-rgb">rgb(${rgb.r}, ${rgb.g}, ${rgb.b})</div>
+        ${oog ? '<div class="swatch-oog" title="sRGB に入りきらない色。R・G・B を 0〜1 に切り捨てて表示しているので、実際はもっと鮮やか（または明るい）">色域外</div>' : ''}
       </div>`;
     const hexEl = item.querySelector(".swatch-hex");
     hexEl.addEventListener("click", () => {

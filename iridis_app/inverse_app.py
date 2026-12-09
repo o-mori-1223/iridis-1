@@ -24,7 +24,7 @@ from RCWA2D.inverse.targets import PRESET_COLORS
 from RCWA2D.structure_builder import columns_to_layers
 
 from .column_calc import calc_1d
-from .common import build_nk_fn_map
+from .common import build_nk_fn_map, thread_alive
 from .log import get_logger
 
 TAB_INVERSE = '🎯 逆設計'
@@ -42,7 +42,9 @@ _INV_WIDTH_NM = 500.0   # エディタへ反映するときの列の幅（平ら
 _SEC_PER_WALL = 0.055
 
 # 入力欄の既定値。タブを離れると入力欄が描かれず Streamlit が値を捨てるので、控え（inv_saved）から戻す
-_DEFAULTS = {'inv_kind': 'color', 'inv_ignore_l': False, 'inv_agg': 'mean', 'inv_spec_angle': 0.0, 'inv_family': 'film',
+_PRESET_ICON = {'青': '🟦', '緑': '🟩', '黄': '🟨', '赤': '🟥'}
+
+_DEFAULTS = {'inv_kind': 'color', 'inv_ignore_l': False, 'inv_lmin': 0.0, 'inv_agg': 'mean', 'inv_spec_angle': 0.0, 'inv_family': 'film',
              'inv_mats': ['SiO2', 'TiO2'], 'inv_nmax': 8, 'inv_tmin': 20.0, 'inv_tmax': 300.0, 'inv_tstep': 1.0,
              'inv_total': 0.0, 'inv_pol': 'avg', 'inv_effort': 'standard', 'inv_tol': 0.0,
              'inv_gr_mats': ['TiO2'], 'inv_gr_p': (160, 400), 'inv_gr_h': (40, 300), 'inv_gr_wmin': 40.0, 'inv_gr_gap': 40.0,
@@ -92,7 +94,7 @@ def parse_spectrum_csv(data):
 
 
 def _set_preset(hex_):
-    """青・緑・赤のボタン: チェックの入った角度すべてに同じ色を入れる（どれも入っていなければ 0° に）。"""
+    """青・緑・黄・赤のボタン: チェックの入った角度すべてに同じ色を入れる（どれも入っていなければ 0° に）。"""
     ss = st.session_state
     angles = [int(th) for th, _, _ in _COLOR_ANGLES]
     on = [a for a in angles if ss.get(f'inv_use_{a}')]
@@ -161,7 +163,7 @@ def render_target():
     if kind == 'color':
         box = st.container(horizontal=True, vertical_alignment='center')
         for name, hx in PRESET_COLORS.items():
-            box.button(f'{ {"青": "🟦", "緑": "🟩", "赤": "🟥"}[name] } {name}', key=f'inv_preset_{name}', on_click=_set_preset, args=(hx,),
+            box.button(f'{_PRESET_ICON.get(name, "")} {name}', key=f'inv_preset_{name}', on_click=_set_preset, args=(hx,),
                        help=f'チェックの入った角度すべてを {hx} にする。そのあと下の欄で角度ごとに直せる。')
         angles, hexes = [], []
         for col, (theta, _, _) in zip(st.columns(3), _COLOR_ANGLES):
@@ -177,6 +179,10 @@ def render_target():
             ignore_l = st.checkbox('明るさは問わない（色相と彩度だけ合わせる）', key='inv_ignore_l',
                                    help='構造色は鮮やかでも暗くなりやすく、明るく鮮やかな色は反射率 ≤ 1 では出せないことがある。'
                                         'そのときは明るさを外すと色みの合う構造が見つかりやすい。')
+            lmin = st.number_input('明るさの下限 L*（0 なら下限なし）', 0.0, 100.0, step=1.0, key='inv_lmin',
+                                   help='どの角度でも L* がこれ以上になるよう探す（足りない L* 1 につき、ずれ ΔE₀₀ に 1 を足す）。'
+                                        '黄色は暗いとオリーブ色に見えるので、「明るさは問わない」と一緒に 60 程度を入れると、'
+                                        '色みを合わせつつ明るさも保てる。')
         with o2:
             agg = st.radio('角度が複数のとき', list(_AGG_LABEL), format_func=_AGG_LABEL.get, horizontal=True,
                            key='inv_agg', disabled=len(angles) < 2,
@@ -184,8 +190,14 @@ def render_target():
         if not angles:
             return None, '', '目標の色を 1 つ以上選んでください。'
         _target_preview(angles, hexes)
-        desc = '・'.join(f'{a:g}° {h}' for a, h in zip(angles, hexes)) + ('（明るさは問わない）' if ignore_l else '')
-        return ColorTarget(angles, hexes, ignore_lightness=ignore_l, aggregate=agg), desc, None
+        if PRESET_COLORS['黄'] in [h.lower() for h in hexes]:
+            st.caption('黄色は、500〜700 nm を広く反射しないと暗いオリーブ色になる。角度でも色がずれやすいので、'
+                       '0°・30°・60° のすべてに黄を入れて「一番ずれた角度」で探し、平らな多層膜なら材料に Silicon '
+                       '（青を吸収する）を入れると、どの角度でも黄が保たれやすい。')
+        desc = ('・'.join(f'{a:g}° {h}' for a, h in zip(angles, hexes)) + ('（明るさは問わない）' if ignore_l else '')
+                + (f'（L* ≥ {lmin:g}）' if lmin > 0 else ''))
+        return (ColorTarget(angles, hexes, ignore_lightness=ignore_l, aggregate=agg, min_lightness=float(lmin)),
+                desc, None)
 
     s1, s2 = st.columns([3, 1])
     with s1:
@@ -336,9 +348,7 @@ def _columns_settings(nk_namelist, target):
 
 
 # ---------------------------------------------------------------- 裏での探索
-def job_running(key):
-    job = st.session_state.get(key)
-    return job is not None and job['thread'].is_alive()
+job_running = thread_alive   # 逆設計の探索（session_state[key] = {'thread', ...}）が動いているか
 
 
 def start_job(key, meta, fn):
@@ -404,7 +414,8 @@ def render_progress(key):
 
 
 def target_meta(target, desc):
-    tgt = ({'hexes': list(target.hexes), 'angles_deg': list(target.angles_deg), 'ignore_lightness': target.ignore_lightness}
+    tgt = ({'hexes': list(target.hexes), 'angles_deg': list(target.angles_deg), 'ignore_lightness': target.ignore_lightness,
+            'min_lightness': float(target.min_lightness)}
            if target.kind == 'color' else {'wl_nm': target.wl_nm.tolist(), 'R': target.R.tolist(), 'angle_deg': target.angle_deg})
     return {'kind': target.kind, 'target': tgt, 'desc': desc, 'unit': 'ΔE₀₀' if target.kind == 'color' else 'RMSE %'}
 
@@ -496,8 +507,10 @@ def _s4_check(cand, res, nk_subst_fn, n_env):
         if res['kind'] == 'color':
             lab = cm.spectrum_to_lab(cm.to_cie_grid(wl, R))
             row['S4 の色'] = cm.xyz_to_hex(cm.spectrum_to_xyz(cm.to_cie_grid(wl, R)))
+            # 探索と同じずれ（明るさの下限があれば、L* の足りない分を足す。下限が無かった頃の記録は 0）
+            short = max(0.0, float(res['target'].get('min_lightness', 0.0)) - float(lab[0]))
             row['ΔE₀₀（S4）'] = float(cm.delta_e2000(lab, cm.hex_to_lab(res['target']['hexes'][i]),
-                                                     ignore_lightness=res['target']['ignore_lightness']))
+                                                     ignore_lightness=res['target']['ignore_lightness'])) + short
         else:
             row['RMSE %（S4）'] = float(100 * np.sqrt(np.mean((R - np.interp(wl, res['target']['wl_nm'],
                                                                          res['target']['R'])) ** 2)))

@@ -12,6 +12,7 @@ from collections import OrderedDict
 import numpy as np
 
 from RCWA2D import s4_parallel
+from RCWA2D.structure_builder import ENV_MATERIAL, SUBST_MATERIAL
 
 from .log import get_logger
 
@@ -19,6 +20,31 @@ _log = get_logger('iridis.1d')
 _CACHE = OrderedDict()
 _CACHE_MAX = 256           # 1エントリ = 4 x [nwl, norder] の float 配列
 _CACHE_LOCK = threading.Lock()
+
+
+def film_material_names(columns):
+    """列の膜に使っている材質名（環境・基板と同じ、は除く）。nk ファイルを読む対象。"""
+    names = []
+    for col in columns:
+        for fl in col['film_layers']:
+            ft = fl.get('type', 'simple')
+            if ft in ('simple', 'taper'):
+                names.append(fl.get('material', ''))
+            elif ft == 'pair':
+                names += [fl.get('mat_a', ''), fl.get('mat_b', '')]
+    return [m for m in names if m and m not in (ENV_MATERIAL, SUBST_MATERIAL)]
+
+
+def component_1d(ir, norder, suffix, repr_order=0):
+    """次数ごとの反射率 ir [nwl, norder] → 光の成分のスペクトル。
+    suffix: 'single'（次数 repr_order だけ）・'diff'（0 次以外の合計）・'total'（全次数の合計）。合計は 0〜1 に切る。"""
+    ir = np.asarray(ir, float)
+    if suffix == 'total':
+        return np.clip(ir.sum(axis=1), 0, 1)
+    if suffix == 'diff':
+        idx = [j for j in range(ir.shape[1]) if j != norder // 2]
+        return np.clip(ir[:, idx].sum(axis=1), 0, 1) if idx else np.zeros(ir.shape[0])
+    return ir[:, norder // 2 + int(repr_order)]
 
 
 def layers_cache_key(layers):

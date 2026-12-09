@@ -10,6 +10,7 @@ import io
 import numpy as np
 import plotly.graph_objects as go
 
+from .column_calc import component_1d
 from .records import from_jsonable_array
 
 QUANTITIES = {
@@ -43,7 +44,7 @@ def spectrum(row, qkey, theta_deg=None):
         return None
     if r["mode"] == "single":
         ir = from_jsonable_array(r["irp" if qkey.startswith("Rp") else "irs"])
-        y = np.clip(ir.sum(axis=1), 0, 1) if qkey.endswith("_total") else ir[:, r["norder"] // 2 + r.get("repr_order", 0)]
+        y = component_1d(ir, r["norder"], "total" if qkey.endswith("_total") else "single", r.get("repr_order", 0))
         return wl, y, th[0]
     key = {"Rp": "Rp2d", "Rs": "Rs2d", "Rp_total": "Rp_total_2d", "Rs_total": "Rs_total_2d"}[qkey]
     return wl, from_jsonable_array(r[key])[i], th[i]

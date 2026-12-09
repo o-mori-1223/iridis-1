@@ -3,8 +3,6 @@
 周期は 2 つの列（段差の上・下）からなる。探す寸法は 2 つの列の幅・段差の高さ・2 材料の膜厚・ペアの数。
 膜のモデルは「🧱 構造」の列ビルダーと同じ（等形成膜。列ごとに膜を積む）。
 """
-import numpy as np
-
 from ...structure_builder import columns_to_layers
 from ..runner import Level, Var, snap_vars
 

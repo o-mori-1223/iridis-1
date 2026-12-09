@@ -5,8 +5,9 @@ import numpy as np
 
 from .. import color_metrics as cm
 
-# 画面の青・緑・赤のボタンが入れる色
-PRESET_COLORS = {'青': '#1f5fd0', '緑': '#1fa045', '赤': '#d0282e'}
+# 画面の青・緑・黄・赤のボタンが入れる色（並びは波長の順）。
+# 黄は明るい色なので、反射率 0.9 程度の広い帯（500〜700 nm）が要る（cm.example_spectrum の最大反射率 0.90）
+PRESET_COLORS = {'青': '#1f5fd0', '緑': '#1fa045', '黄': '#f0c419', '赤': '#d0282e'}
 
 
 @dataclass
@@ -16,6 +17,7 @@ class ColorTarget:
     hexes: list
     ignore_lightness: bool = False   # True なら明度を比べず、色相と彩度だけ合わせる
     aggregate: str = 'mean'          # 角度ごとの ΔE の 'mean'（平均）か 'max'（最悪の角度）
+    min_lightness: float = 0.0       # 明るさの下限 L*（0 なら下限なし）。足りない分（L* の差）を角度ごとのずれに足す
     kind: str = field(default='color', init=False)
 
     @property
@@ -55,13 +57,20 @@ def _on_cie(wl, R):
     return R if np.array_equal(wl, cm.CIE_WL) else cm.to_cie_grid(wl, R)
 
 
+def lightness_shortfall(target, L):
+    """明るさの下限に L* が足りない分（下限なし・下限以上なら 0）。1 足りないごとにずれ（ΔE₀₀）を 1 足す。"""
+    return np.maximum(0.0, float(target.min_lightness) - np.asarray(L, float))
+
+
 def losses(target, wl, Rs):
     """角度ごとの反射率 Rs（各 [候補, 波長 wl]）→（ずれ [候補], 角度ごとのずれ [候補, 角度]）。
-    色は ΔE₀₀、スペクトルは RMSE [%]。"""
+    色は ΔE₀₀（明るさの下限があれば、L* の足りない分を足す）、スペクトルは RMSE [%]。"""
     if target.kind == 'color':
-        per = np.stack([cm.delta_e2000(cm.spectrum_to_lab(_on_cie(wl, R)), cm.hex_to_lab(h),
-                                       ignore_lightness=target.ignore_lightness)
-                        for R, h in zip(Rs, target.hexes)], axis=1)
+        labs = [cm.spectrum_to_lab(_on_cie(wl, R)) for R in Rs]
+        per = np.stack([cm.delta_e2000(lab, cm.hex_to_lab(h), ignore_lightness=target.ignore_lightness)
+                        for lab, h in zip(labs, target.hexes)], axis=1)
+        if target.min_lightness > 0:
+            per = per + np.stack([lightness_shortfall(target, lab[..., 0]) for lab in labs], axis=1)
         return (per.max(axis=1) if target.aggregate == 'max' else per.mean(axis=1)), per
     order = np.argsort(target.wl_nm)
     R_t = np.interp(wl, np.asarray(target.wl_nm, float)[order], np.asarray(target.R, float)[order])
@@ -78,6 +87,8 @@ def residuals(target, wl, R):
             lab, t = cm.spectrum_to_lab(_on_cie(wl, np.asarray(r)[None, :]))[0], cm.hex_to_lab(h)
             d = (lab - t) / np.array([1.0, 1 + 0.045 * np.hypot(t[1], t[2]), 1 + 0.045 * np.hypot(t[1], t[2])])
             out.append(d[1:] if target.ignore_lightness else d)
+            if target.min_lightness > 0:
+                out.append(np.atleast_1d(lightness_shortfall(target, lab[0])))
         return np.concatenate(out)
     order = np.argsort(target.wl_nm)
     R_t = np.interp(wl, np.asarray(target.wl_nm, float)[order], np.asarray(target.R, float)[order])

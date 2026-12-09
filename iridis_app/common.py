@@ -29,6 +29,18 @@ def show_result_tab(mode):
     st.session_state[TAB_KEYS[mode]] = TAB_RESULT
 
 
+def thread_alive(key):
+    """session_state[key]['thread'] が動いているか。key は計算（2D の 'calc_state'）・収束確認（'conv_state'）・
+    逆設計（'inv_job_1d'・'inv_job_2d'）の状態。"""
+    th = (st.session_state.get(key) or {}).get('thread')
+    return th is not None and th.is_alive()
+
+
+def s4_busy(*keys):
+    """keys の計算のどれかが裏で動いているか（S4 を同時に動かすとメモリが足りなくなるので、そのあいだ別の計算を止める）。"""
+    return any(thread_alive(k) for k in keys)
+
+
 def compact_page_css():
     """画面上部の余白と見出しを小さくして、縦に入る量を増やす。"""
     st.html("""

@@ -18,7 +18,6 @@ from dataclasses import dataclass, replace
 import numpy as np
 from scipy.optimize import differential_evolution
 
-from ... import color_metrics as cm
 from ... import tmm
 from .. import targets
 
