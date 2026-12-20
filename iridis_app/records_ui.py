@@ -27,7 +27,10 @@ import streamlit as st
 
 from RCWA2D.color_display import render_gsolver_style_display
 
-from .common import POL_NAME, TAB_KEYS, TAB_STRUCT, get_nk_list, pol_switch, pol_view, show_result_tab
+from . import color_robust
+from .color_eval_sources import design_from_record
+from .color_eval_ui import render_panel
+from .common import POL_NAME, TAB_KEYS, TAB_STRUCT, get_nk_list, pol_switch, pol_view, s4_busy, show_result_tab
 from .log import get_logger
 from .records import (RecordStore, RecordsError, cached_git_info, from_jsonable_array, guess_type, make_record,
                       start_git_info, to_jsonable)
@@ -161,6 +164,22 @@ def render_auth_sidebar():
 # ---------------------------------------------------------------------------
 # 条件の読み込み（記録 → 画面）
 # ---------------------------------------------------------------------------
+def _version_differences(row):
+    """保存したときと今とで違う点（nk ファイルの中身・コードの版）の注意書き。再計算の結果がずれる原因になる。"""
+    out = []
+    changed, missing = nk_differences(row.get("nk_snapshot"))
+    if changed:
+        out.append(f"nk ファイルの中身が保存したときと違います: {', '.join(changed)}（再計算の結果がずれることがあります）")
+    if missing:
+        out.append(f"保存したときの nk ファイルがこの PC にありません: {', '.join(missing)}")
+    commit, _ = cached_git_info(wait_s=0)
+    if row.get("git_commit") and commit and commit != row["git_commit"]:
+        out.append(f"コードの版が違います（保存時 {row['git_commit'][:8]}、いま {commit[:8]}）。")
+    if row.get("git_dirty"):
+        out.append("保存したときのコードには未コミットの変更がありました（完全には再現できないことがあります）。")
+    return out
+
+
 def _do_restore(row, autorun):
     """記録の条件を 1D/2D 画面の入力欄へ書き戻し、その画面へ切り替える（on_click で呼ぶ）。"""
     mode = row["mode"]
@@ -171,16 +190,7 @@ def _do_restore(row, autorun):
     except (KeyError, TypeError, ValueError) as e:
         _flash("detail", "error", f"この記録の条件は読み込めません（{type(e).__name__}: {e}）。")
         return
-    changed, missing = nk_differences(row.get("nk_snapshot"))
-    if changed:
-        warn.append(f"nk ファイルの中身が保存したときと違います: {', '.join(changed)}（再計算の結果がずれることがあります）")
-    if missing:
-        warn.append(f"保存したときの nk ファイルがこの PC にありません: {', '.join(missing)}")
-    commit, _ = cached_git_info(wait_s=0)
-    if row.get("git_commit") and commit and commit != row["git_commit"]:
-        warn.append(f"コードの版が違います（保存時 {row['git_commit'][:8]}、いま {commit[:8]}）。")
-    if row.get("git_dirty"):
-        warn.append("保存したときのコードには未コミットの変更がありました（完全には再現できないことがあります）。")
+    warn += _version_differences(row)
     ss["app_mode"] = APP_MODE[mode]
     ss["records_restored"] = {"id": row["id"], "title": row["title"], "mode": mode, "result": row["result"],
                               "t": time.time()}
@@ -560,7 +570,8 @@ def _render_result_like_calc(row):
     """保存した結果を、計算画面と同じ形で表示する。
     角度掃引: Gsolver'S COLOR.html 互換表示（スウォッチ 0/30/60°＋角度チャート＋スペクトルチャート）。
       途中で止めた計算（全点がそろっていない）だけは、計算画面と同じく簡易ヒートマップ。
-    単一角度: 計算画面と同じ折れ線（2D は R0・R_total・T0・T_total、1D は指定次数の Rp・Rs）。"""
+    単一角度: 計算画面と同じ折れ線（2D は R0・R_total・T0・T_total、1D は指定次数の Rp・Rs）。
+    戻り値は表示している光の成分（発色の評価に使う。2D は 'R0' など、1D は 'single'/'diff'/'total'）。"""
     rid, r = row["id"], row["result"]
     th = angles(row)
     wl = from_jsonable_array(r["wl_nm"])
@@ -579,9 +590,9 @@ def _render_result_like_calc(row):
             st.plotly_chart(spectra_fig([(name, wl1, from_jsonable_array(src[q]).reshape(-1))
                                          for name, q in QUANTITIES["2d"].items()],
                                         f"θ={th[0]:g}°, {cond}"), width="stretch")
-            return
+            return "R0"
         qname = st.selectbox("表示する量", list(QUANTITIES["2d"]), key=f"rec_q_{rid}")
-        q = QUANTITIES["2d"][qname]
+        q = comp = QUANTITIES["2d"][qname]
         z = from_jsonable_array(src[q])
         complete = sw is not None and not (row.get("summary") or {}).get("partial")
         sw_th, sw_vals = (sw["theta_deg"], from_jsonable_array(sw[q])) if sw is not None else ([], [])
@@ -593,7 +604,7 @@ def _render_result_like_calc(row):
             series.append((f"偏光なし (m={label})", series[0][1],
                            0.5 * (np.asarray(series[0][2], float) + np.asarray(series[1][2], float))))
             st.plotly_chart(spectra_fig(series, f"AOI {th[0]:g} deg", mode="lines"), width="stretch")
-            return
+            return "single"
         c1, c2 = st.columns([1, 3])
         with c1:
             pol = pol_switch(f"rec_pol_{rid}", ("Ravg", "Rs", "Rp"), POL_NAME)
@@ -601,7 +612,7 @@ def _render_result_like_calc(row):
                  "全次数合算 (0次光含む)": "total"}
         with c2:
             qname = st.radio("表示する光成分", list(modes), index=2, horizontal=True, key=f"rec_ord_{rid}")
-        suffix = modes[qname]
+        suffix = comp = modes[qname]
         key = {"single": "{}2d", "diff": "{}_diff_2d", "total": "{}_total_2d"}[suffix]
         zs = {(q, suffix): from_jsonable_array(r[key.format(q)]) for q in ("Rp", "Rs")}
         show_sw = bool(r.get("show_swatches"))
@@ -621,6 +632,18 @@ def _render_result_like_calc(row):
     else:
         st.info("途中で打ち切られた計算なので、Gsolver'S COLOR.html 互換表示ではなく簡易ヒートマップで表示しています。")
         st.plotly_chart(heatmap_fig(row, qname, q), width="stretch")
+    return comp
+
+
+def _robust_spec(row, comp):
+    """発色の評価の「寸法のばらつき」を、記録に残っている条件から計算する指定。"""
+    diffs = _version_differences(row)
+    note = "記録に残っている条件で計算する。" + (
+        "ただし次の点が保存したときと違うので、元の色（保存した結果）との差が少し出ることがある: " + " / ".join(diffs)
+        if diffs else "")
+    return color_robust.panel_spec(row["mode"], f"rec_{row['id']}_{comp}",
+                                   lambda: color_robust.ctx_from_record(row, comp),
+                                   busy=s4_busy("calc_state", "conv_state", "inv_job_2d", "inv_job_1d"), note=note)
 
 
 def _render_detail(store, row, user, projects):
@@ -649,7 +672,9 @@ def _render_detail(store, row, user, projects):
 
     th = angles(row)
     qmap = QUANTITIES[row["mode"]]
-    _render_result_like_calc(row)
+    comp = _render_result_like_calc(row)
+    st.divider()
+    render_panel(design_from_record(row, comp), f"rec_{row['id']}", robust=_robust_spec(row, comp))
 
     d1, d2 = st.columns(2)
     with d1:

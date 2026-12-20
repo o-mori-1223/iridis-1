@@ -19,6 +19,14 @@ S4 は次数（NumBasis）を増やすほど正確だが急に重くなる。そ
   geometry(x, level)  寸法 → {'pitch_nm', 'gamma_deg', 'layers'}
   describe(x)         寸法 → {'summary', 'dims', 'apply'}（画面の表示と、編集画面へ渡す構造）
   post(ctx, x, level, solve)  （任意）確かめた候補への追加の情報
+  features(x)         （任意）寸法 → {'gap', 'pitch', 'height', 'fill', …}（寸法の好み Preference に使う）
+  check_level         （任意）寸法の好みがあるとき、最後に残った候補の収束を確かめる次数
+
+寸法の好み（Settings.preference）: 「ずれが ε 以内の候補の中で、すき間を小さく」などを指定する。
+  順位は「ε 以内か」→「好みの値」→「ずれ」の順（ε を超える候補はずれの小さい順で、ε 以内の後ろ）。
+  2 段目の仕上げのあとに、好みの向きへ寸法を寄せる段階（_lean）を足す。最後に残った候補は check_level でも
+  計算し、ずれの差が CONVERGE_TOL を超えれば「収束していない」として許容内から外す（すき間が狭いと、
+  NumBasis を上げても値が定まらないことがある）。計算した候補から、ずれと好みの値の兼ね合い（パレート前線）も返す。
 """
 from dataclasses import dataclass
 
@@ -50,11 +58,35 @@ class Level:
 # 候補数。n0: ばらまく数、r1: (回数, 1 回の候補数)、top2: 2 段目で計算し直す数、r2: (回数, 候補数)、
 # polish: 仕上げ（_polish）の回数、verify: 確かめる数、
 # correct: 細かい計算との差を補正して直す回数
+# lean: 寸法の好みの向きへ寄せる回数（好みがあるときだけ）
 EFFORTS = {
-    'quick': dict(n0=64, r1=(3, 24), top2=6, r2=(1, 12), polish=3, verify=2, correct=1),
-    'standard': dict(n0=192, r1=(4, 32), top2=12, r2=(2, 20), polish=4, verify=3, correct=2),
-    'careful': dict(n0=384, r1=(6, 48), top2=16, r2=(4, 24), polish=7, verify=5, correct=3),
+    'quick': dict(n0=64, r1=(3, 24), top2=6, r2=(1, 12), polish=3, verify=2, correct=1, lean=3),
+    'standard': dict(n0=192, r1=(4, 32), top2=12, r2=(2, 20), polish=4, verify=3, correct=2, lean=4),
+    'careful': dict(n0=384, r1=(6, 48), top2=16, r2=(4, 24), polish=7, verify=5, correct=3, lean=6),
 }
+
+# 寸法の好みに使える特徴量（構造の features(x) のキー）→ (名前, 単位)
+PREF_FEATURES = {'gap': ('すき間', 'nm'), 'pitch': ('周期', 'nm'), 'height': ('高さ', 'nm'), 'fill': ('充填率', '')}
+CONVERGE_TOL = 1.0      # 細かい計算と、さらに細かい計算（check_level）のずれの差がこれを超えたら「収束していない」
+FRONT_VERIFY = 3        # 兼ね合いの曲線から、細かい計算で確かめる点の数
+_LEAN_KS = (1, 2, 4)    # 寄せる幅（変数の範囲の 1% を 1 として、その倍数）
+
+
+@dataclass(frozen=True)
+class Preference:
+    """寸法の好み: ずれが eps 以内の候補の中で、feature を direction（'min' = 小さく / 'max' = 大きく）へ。"""
+    feature: str
+    direction: str = 'min'
+    eps: float = 2.0
+
+    def signed(self, family, x):
+        """小さいほど好ましい値（'max' なら符号を逆に）。"""
+        v = float(family.features(x)[self.feature])
+        return v if self.direction == 'min' else -v
+
+    def label(self):
+        name = PREF_FEATURES.get(self.feature, (self.feature, ''))[0]
+        return f'{name}を' + ('小さく' if self.direction == 'min' else '大きく')
 
 
 @dataclass
@@ -63,6 +95,13 @@ class Settings:
     effort: str = 'standard'
     tol: float = 0.0         # 2 段目のずれがこれ以下になったら、寸法を直すのをやめる（0 なら打ち切らない）
     seed: int = 0
+    preference: Preference = None   # 寸法の好み（None なら今までどおり、ずれだけで並べる）
+
+
+def active_preference(family, settings):
+    """この構造で使える好み（構造が features を持たなければ None）。"""
+    p = settings.preference
+    return p if p is not None and hasattr(family, 'features') else None
 
 
 def snap_vars(X, variables):
@@ -116,6 +155,16 @@ class Context:
         self.stop_event, self.tick = stop_event, tick
         self.cache = {}
         self.offset = {}      # 段階 → 細かい計算との反射率の差 [角度, 波長]（補正してずれを測る）
+        self.pref = active_preference(family, settings)
+
+    def score(self, entry):
+        """並べる順の鍵（小さいほど良い）。entry = (x, ずれ, …)。
+        好みが無ければ (ずれ,)。あれば ε 以内を先に、その中は好みの値の順、同じならずれの順。"""
+        loss = entry[1]
+        if self.pref is None:
+            return (loss,)
+        v = self.pref.signed(self.family, entry[0])
+        return (0, v, loss) if loss <= self.pref.eps else (1, loss, v)
 
     def stopped(self):
         return self.stop_event is not None and self.stop_event.is_set()
@@ -177,13 +226,14 @@ class Context:
         return [self.cache[(k, level)] for k in dict.fromkeys(keys) if (k, level) in self.cache]
 
     def ranked(self, level):
-        """その段階で計算した候補を、ずれの小さい順に（offset があれば、補正した反射率で測ったずれ）。"""
+        """その段階で計算した候補を、良い順に（offset があれば、補正した反射率で測ったずれ）。
+        好みが無ければずれの小さい順、あれば score の順。"""
         out = [v for (k, l), v in self.cache.items() if l == level]
         if level in self.offset and out:
             Rs = np.array([v[3] for v in out]) + self.offset[level][None]
             loss, per = targets.losses(self.target, self.wl(level), [Rs[:, a] for a in range(Rs.shape[1])])
             out = [(v[0], float(l), p, r) for v, l, p, r in zip(out, loss, per, Rs)]
-        return sorted(out, key=lambda v: v[1])
+        return sorted(out, key=self.score)
 
     def set_offset(self, coarse, fine, x):
         """寸法 x での、細かい段階 fine と粗い段階 coarse の反射率の差を、coarse の補正として使う。"""
@@ -240,9 +290,10 @@ def _polish_size(n_vars):
     return 2 * n_vars + len(_DAMPING) * len(_SCALES)
 
 
-def _polish(ctx, level, iters, on_best, tol=0.0):
+def _polish(ctx, level, iters, on_best, tol=0.0, pick=None):
     """一番良い候補の寸法を 1 つずつ少し動かして色（スペクトル）の変化の傾きを測り、目標に近づく向きへ動かす
-    （ガウス・ニュートン法。止まりやすさの違う歩幅をいくつか並列に試す）。良くならなければ、動かす幅を半分にする。"""
+    （ガウス・ニュートン法。止まりやすさの違う歩幅をいくつか並列に試す）。良くならなければ、動かす幅を半分にする。
+    pick(ranked) を与えると、一番良い候補の代わりにそれが返す候補から動かす（None なら終わる）。"""
     fam = ctx.family
     V = fam.variables
     num = [j for j, v in enumerate(V) if v.unit]      # 長さの寸法だけ（ペアの数・材料の順は変えない）
@@ -254,12 +305,15 @@ def _polish(ctx, level, iters, on_best, tol=0.0):
         r = ctx.ranked(level)
         if ctx.stopped() or not r or (tol > 0 and r[0][1] <= tol):
             return
-        if base is not None and np.array_equal(base, r[0][0]):
+        e0 = r[0] if pick is None else pick(r)
+        if e0 is None:
+            return
+        if base is not None and np.array_equal(base, e0[0]):
             if np.all(h[num] <= step[num]):
                 return
             h = np.maximum(0.5 * h, step)
-        base = r[0][0].copy()
-        res0 = targets.residuals(ctx.target, wl, r[0][3])
+        base = e0[0].copy()
+        res0 = targets.residuals(ctx.target, wl, e0[3])
         X = fam.project(np.array([base + s * h[j] * np.eye(len(V))[j] for j in num for s in (1, -1)]))
         off = ctx.offset.get(level, 0.0)
         got = {tuple(e[0]): e for e in ctx.evaluate(X, level)}
@@ -283,6 +337,76 @@ def _polish(ctx, level, iters, on_best, tol=0.0):
         on_best(level)
 
 
+def lean_moves(family, pref, x):
+    """寸法 x から、好みの向き（pref.signed が小さくなる向き）へ動かした候補 [候補, 変数]（project 済み）。
+    1 つの変数だけ動かすものと、好みの向きに効く変数をまとめて動かすものを、幅 _LEAN_KS で作る。"""
+    V = family.variables
+    h = np.array([max(0.01 * (v.hi - v.lo), v.step) for v in V])
+    v0 = pref.signed(family, x)
+    dirs = []
+    for j, v in enumerate(V):
+        if not v.unit:
+            continue
+        for s in (1.0, -1.0):
+            y = x.copy()
+            y[j] += s * h[j]
+            if pref.signed(family, family.project(y[None])[0]) < v0 - 1e-9:
+                dirs.append((j, s))
+                break
+    moves = [{j: s} for j, s in dirs] + ([dict(dirs)] if len(dirs) > 1 else [])
+    X = []
+    for mv in moves:
+        for k in _LEAN_KS:
+            y = x.copy()
+            for j, s in mv.items():
+                y[j] += s * k * h[j]
+            X.append(y)
+    if not X:
+        return np.empty((0, len(V)))
+    X = family.project(np.array(X))
+    keep = [i for i, y in enumerate(X) if pref.signed(family, y) < v0 - 1e-9]
+    return np.unique(X[keep], axis=0) if keep else np.empty((0, len(V)))
+
+
+def _lean(ctx, level, iters, on_best):
+    """ε 以内の一番良い候補から、好みの向きへ寸法を寄せる。寄せた候補のうち、好みの値が今より良く、ずれの一番小さい
+    ものを 1 回仕上げ直して（_polish）色を取り戻す。ε 以内の候補が無いか、一番良い候補が変わらなくなったら終わる。"""
+    pref, fam = ctx.pref, ctx.family
+    if pref is None:
+        return
+    last = None
+    for _ in range(iters):
+        r = ctx.ranked(level)
+        if ctx.stopped() or not r or r[0][1] > pref.eps:
+            return
+        x0 = r[0][0]
+        if last is not None and np.array_equal(last, x0):
+            return
+        last = x0.copy()
+        X = lean_moves(fam, pref, x0)
+        if len(X):
+            ctx.evaluate(X, level)
+            on_best(level)
+        v0 = pref.signed(fam, x0)
+
+        def better_side(rk):
+            c = [e for e in rk if pref.signed(fam, e[0]) < v0 - 1e-9]
+            return min(c, key=lambda e: e[1]) if c else None
+        _polish(ctx, level, 1, on_best, pick=better_side)
+
+
+def pareto(entries, pref, family, cap=None):
+    """[(x, ずれ, …)] → ずれも好みの値も、ほかの候補に負けていないもの（好みの値の良い順）。cap より大きいずれは除く。"""
+    pts = sorted(((pref.signed(family, e[0]), e[1], e) for e in entries if cap is None or e[1] <= cap),
+                 key=lambda t: (t[0], t[1]))
+    out, best = [], np.inf
+    for v, loss, e in pts:
+        if loss < best - 1e-12:
+            out.append(e)
+            best = loss
+    return out
+
+
 def plan_cost(family, target, settings):
     """探索全体の重さ（相対値）・そのうち 3 段目の重さ・段階ごとの候補数。"""
     e = _counts(family, settings.effort)
@@ -295,9 +419,28 @@ def plan_cost(family, target, settings):
         return cost_per_candidate(level, n_wl, len(target.angles), len(family.geometry(mid, level)['layers']))
 
     last = (e['verify'] + e['correct']) * one(L3) + 2 * e['correct'] * polish * one(L2)
+    lean = 0.0
+    if active_preference(family, settings) is not None:
+        lean = e['lean'] * (_lean_size(family) + polish) * one(L2)
+        last += FRONT_VERIFY * one(L3) + (_check_count(e) * one(family.check_level) if _check_level(family) else 0.0)
     total = ((e['n0'] + e['r1'][0] * e['r1'][1]) * one(L1)
-             + (e['top2'] + e['r2'][0] * e['r2'][1] + e['polish'] * polish) * one(L2) + last)
+             + (e['top2'] + e['r2'][0] * e['r2'][1] + e['polish'] * polish) * one(L2) + lean + last)
     return total, last, e
+
+
+def _lean_size(family):
+    """寄せる段階 1 回で作る候補の数の上限（動かす変数ごと＋まとめて、× 幅の数）。"""
+    n = sum(1 for v in family.variables if v.unit)
+    return (n + 1) * len(_LEAN_KS)
+
+
+def _check_level(family):
+    return getattr(family, 'check_level', None)
+
+
+def _check_count(e):
+    """収束を確かめる候補の数（最後に残った ε 以内の候補のうち、良い順にこれだけ）。"""
+    return min(3, e['verify'] + e['correct'] + FRONT_VERIFY)
 
 
 def plan_wall(family, target, settings):
@@ -310,7 +453,9 @@ def plan_wall(family, target, settings):
     mid = family.project(np.array([[0.5 * (v.lo + v.hi) for v in family.variables]]))[0]
     polish = _polish_size(len(family.variables))
     conc, one = {}, {}
-    for lv in (L1, L2, L3):
+    pref = active_preference(family, settings)
+    L4 = _check_level(family) if pref is not None else None
+    for lv in (L1, L2, L3) + ((L4,) if L4 is not None else ()):
         n_lay = len(family.geometry(mid, lv)['layers'])
         n_wl = len(targets.wavelengths(target, lv.cie_stride, lv.n_wl_max))
         one[lv] = cost_per_candidate(lv, n_wl, len(target.angles), n_lay)
@@ -324,6 +469,11 @@ def plan_wall(family, target, settings):
     wall = (batch(L1, e['n0']) + batch(L1, e['r1'][1], e['r1'][0])
             + batch(L2, e['top2']) + batch(L2, e['r2'][1], e['r2'][0]) + batch(L2, polish, e['polish'])
             + batch(L2, polish, 2 * e['correct']) + batch(L3, 1, n_ver))
+    if pref is not None:              # 寄せる段階・兼ね合いの曲線の点を確かめる・収束を確かめる
+        wall += batch(L2, _lean_size(family), e['lean']) + batch(L2, polish, e['lean']) + batch(L3, 1, FRONT_VERIFY)
+        if L4 is not None:
+            wall += batch(L4, 1, _check_count(e))
+        n_ver += FRONT_VERIFY
     if hasattr(family, 'post'):       # 周期を動かして確かめる（中くらいの次数・0° だけ・3 つ）＋ 回折光（全部の角度・1 つ）
         wall += batch(L2, 3, n_ver) / max(1, len(target.angles)) + batch(L2, 1, n_ver)
     return wall, {'workers': s4_parallel.n_workers(), 'concurrency': min(conc.values()),
@@ -389,6 +539,7 @@ def search(families, target, nk_fns, n_env, nk_sub_fn, settings=None, progress_c
             on_best(L2)
             _around(ctx, L2, *e['r2'], 0.06, rng, on_best, tol=s.tol)
             _polish(ctx, L2, e['polish'], on_best, tol=s.tol)
+            _lean(ctx, L2, e['lean'], on_best)       # 寸法の好みがあるときだけ
         # 3. 確かめる（前の段階が早く終わったときは、進み具合をここで合わせる）
         state['stage'] = 2
         state['done'] = max(state['done'], cost - last_cost)
@@ -400,7 +551,7 @@ def search(families, target, nk_fns, n_env, nk_sub_fn, settings=None, progress_c
                     break
             # 一番良い候補で、細かい計算と 2 段目の計算の差を測り、その差を補正して寸法を直し、もう一度確かめる
             for _ in range(e['correct']):
-                best = min(done, key=lambda t: t[2][1])[0] if done else None
+                best = min(done, key=lambda t: ctx.score(t[2]))[0] if done else None
                 if best is None or ctx.stopped() or not ctx.set_offset(L2, L3, best):
                     break
                 _polish(ctx, L2, 2, lambda lv: None, tol=0.0)
@@ -410,12 +561,14 @@ def search(families, target, nk_fns, n_env, nk_sub_fn, settings=None, progress_c
                 done += [(x, L3, r) for r in ctx.evaluate(np.array([x]), L3)]
             ctx.offset.clear()
             on_best(L3)
+        front = _front(ctx, L2, L3, done) if ctx.pref is not None and not ctx.stopped() else None
         # 途中で止めたときは、そこまでで一番細かい計算の候補を出す
         if not done:
             for lv in (L2, L1):
                 if ctx.ranked(lv):
                     done = [(r[0], lv, r) for r in _spread(ctx.ranked(lv), e['verify'], fam.variables)]
                     break
+        checks = _converge(ctx, L3, done, e) if ctx.pref is not None and not ctx.stopped() else {}
         for x, lv, (_, loss, per, R) in done:
             wl = ctx.wl(lv)
             c = {'family': fam.name, 'loss': loss, 'per_angle': [float(v) for v in per], 'angles_deg': list(target.angles),
@@ -427,6 +580,67 @@ def search(families, target, nk_fns, n_env, nk_sub_fn, settings=None, progress_c
             if lv == L3 and not ctx.stopped() and hasattr(fam, 'post'):
                 ctx.tick = None
                 c.update(fam.post(ctx, x, L2) or {})
+            if ctx.pref is not None:
+                chk = checks.get(tuple(x))
+                if chk is not None:
+                    c.update(loss_check=chk[0], norder_check=chk[1], converged=abs(chk[0] - loss) <= CONVERGE_TOL)
+                c['pref'] = {'feature': ctx.pref.feature, 'value': float(fam.features(x)[ctx.pref.feature]),
+                             'within': bool(loss <= ctx.pref.eps and c.get('converged', True))}
+                if front is not None:
+                    c['front'] = front
             cands.append(c)
         done_before += cost
-    return sorted(cands, key=lambda c: c['loss'])
+    return sorted(cands, key=lambda c: _final_key(c, s.preference))
+
+
+def _final_key(c, pref):
+    """結果の並び。好みが無ければずれの小さい順。あれば許容内（ε 以内・収束している）を先に、その中は好みの値の順。"""
+    p = c.get('pref')
+    if pref is None or p is None:
+        return (0, c['loss'], 0.0)
+    v = p['value'] if pref.direction == 'min' else -p['value']
+    return (0, v, c['loss']) if p['within'] else (1, c['loss'], v)
+
+
+def _front(ctx, L2, L3, done):
+    """2 段目で計算した候補から、ずれと好みの値の兼ね合い（パレート前線）を作り、最大 FRONT_VERIFY 点を細かい計算で確かめる。
+    確かめた点は done（候補）にも足す。戻り値: {'feature', 'eps', 'cloud': [[値, ずれ]], 'points': [{…}]}。"""
+    fam, pref = ctx.family, ctx.pref
+    entries = ctx.ranked(L2)
+    cap = max(10.0, 3.0 * pref.eps)
+    fr = pareto(entries, pref, fam, cap=cap)
+    val = lambda x: float(fam.features(x)[pref.feature])
+    known = {tuple(d[0]) for d in done}
+    # 好みの値の範囲に散らばるよう、前線から等間隔に選ぶ（すでに確かめた点は除く）
+    rest = [f for f in fr if tuple(f[0]) not in known]
+    pick = [rest[int(round(i))] for i in np.linspace(0, len(rest) - 1, min(FRONT_VERIFY, len(rest)))] if rest else []
+    fine = {}
+    for f in pick:
+        if ctx.stopped():
+            break
+        for r in ctx.evaluate(np.array([f[0]]), L3):
+            done.append((f[0], L3, r))
+            fine[tuple(f[0])] = r[1]
+    for d in done:
+        if d[1] == L3:
+            fine.setdefault(tuple(d[0]), d[2][1])
+    pts = [{'x': [float(v) for v in f[0]], 'value': val(f[0]), 'loss': float(f[1]), 'loss_fine': fine.get(tuple(f[0]))}
+           for f in fr]
+    cloud = [[val(e[0]), float(e[1])] for e in entries if e[1] <= 30.0][:600]
+    return {'feature': pref.feature, 'direction': pref.direction, 'eps': pref.eps, 'norder': L2.norder,
+            'norder_fine': L3.norder, 'cloud': cloud, 'points': pts}
+
+
+def _converge(ctx, L3, done, e):
+    """最後に残った ε 以内の候補（良い順に _check_count 個）を check_level でも計算する → {寸法: (ずれ, 次数)}。"""
+    L4 = _check_level(ctx.family)
+    if L4 is None:
+        return {}
+    fine = sorted((d for d in done if d[1] == L3 and d[2][1] <= ctx.pref.eps), key=lambda d: ctx.score(d[2]))
+    out = {}
+    for x, _, _ in fine[:_check_count(e)]:
+        if ctx.stopped():
+            break
+        for r in ctx.evaluate(np.array([x]), L4):
+            out[tuple(x)] = (float(r[1]), L4.norder)
+    return out

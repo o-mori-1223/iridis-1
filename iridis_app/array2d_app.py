@@ -29,9 +29,12 @@ from .array2d_model import (build_layers, lattice_vectors_nm, lens_layers, neare
                             preview_color_map, refined_inputs, stack_label)
 from .array2d_preview import incidence_traces, structure_preview_fig
 from .array2d_supercell_editor import render_supercell_editor
+from . import color_robust
+from .color_eval_sources import design_2d_calc
+from .color_eval_ui import render_panel
 from .common import (POL_VIEW, TAB_CHECK, TAB_PREVIEW, TAB_RESULT, TAB_STRUCT, fixed_action_bar_css, main_tabs,
-                     pol_switch, show_result_tab, stop_if_no_s4)
-from .inverse_app import TAB_INVERSE, job_running
+                     pol_switch, s4_busy, show_result_tab, stop_if_no_s4)
+from .inverse_app import TAB_INVERSE
 from .inverse_mie_app import render_inverse_mie_tab
 from .log import ProgressLog, fmt_bytes, get_logger, heartbeat
 from .materials_ui import render_add_material
@@ -399,6 +402,10 @@ def _record_payload(cs):
         result["swatch"] = {"theta_deg": _SWATCH_THETA_DEG, **{k: sw[k] for k in ('R0', 'R_total', 'T0', 'T_total')}}
         if "by_pol" in sw:
             result["swatch"]["by_pol"] = sw["by_pol"]
+    # 発色の評価で計算した寸法のばらつき（{光の成分: 結果}。記録の画面で計算し直さずに見られる）
+    rob = color_robust.saved_for(st.session_state.get("ce_robust"), f"{cs['calc_id']}_")
+    if rob:
+        result["color_robust"] = rob
     return {"params": snap["params"], "result": result, "materials": snap["materials"],
             "summary": {"text": snap["text"], "angle_mode": cs["angle_mode"],
                         "partial": result["n_computed"] < result["n_total"]},
@@ -427,9 +434,7 @@ def _calc_controls(p, layers_fn, msg, snapshot_fn=None):
     with bar:
         rc1, rc2 = st.columns(2)
         with rc1:
-            conv_th = st.session_state.get("conv_state", {}).get("thread")
-            conv_alive = conv_th is not None and conv_th.is_alive()   # 収束確認・逆設計と同時に走らせない（メモリ）
-            conv_alive = conv_alive or job_running('inv_job_2d')
+            conv_alive = s4_busy("conv_state", "inv_job_2d")   # 収束確認・逆設計と同時に走らせない（メモリ）
             calc_requested = st.button("▶ 計算を実行", type="primary", disabled=th_alive or conv_alive,
                                        width="stretch", on_click=show_result_tab, args=("2d",),
                                        help="収束確認・逆設計の実行中は使えない。" if conv_alive else None)
@@ -517,7 +522,18 @@ def _warn_nan_points(Z, theta_deg_ar, wl_ar, swatch_Z):
                f"線形補間しています: {listed}")
 
 
-def _render_results(cs, p):
+def _robust_spec(cs, qkey, busy):
+    """発色の評価の「寸法のばらつき」に渡す計算の指定（iridis_app/color_robust.py）。
+    計算した時点の条件（cs["record"]）から組み直すので、計算した後に画面を変えても計算した構造をずらす。"""
+    result = {"wl_nm": cs["wl_ar"], "angle_mode": cs["angle_mode"], "theta_deg": cs["theta_deg_ar"],
+              "pol_deg": cs.get("pol_deg", 0.0)}
+    params = (cs.get("record") or {}).get("params")
+    return color_robust.panel_spec("2d", f"{cs.get('calc_id')}_{qkey}",
+                                   lambda: color_robust.ctx_from_params("2d", params, result, qkey), busy=busy)
+
+
+def _render_results(cs, p, robust_fn=None):
+    """robust_fn(qkey) は発色の評価の「寸法のばらつき」の指定を返す（None なら出さない）。"""
     result = cs["result"]
     if result is None:
         return
@@ -578,6 +594,13 @@ def _render_results(cs, p):
             st.plotly_chart(heat, width="stretch")
 
     st.caption(f"basisの次数（実際の計算に使われた項数）: {len(result['order_basis'] or ())}")
+
+    # 発色の評価（色見本と同じ量・角度。単一角度は R0）
+    st.divider()
+    rec = cs.get("record") or {}
+    qkey_eval = qkey if cs["angle_mode"] == "角度掃引" else "R0"
+    render_panel(design_2d_calc(cs, qkey_eval, rec.get("default_title", "2D"), rec.get("text", "")), "2d",
+                 robust=robust_fn(qkey_eval) if robust_fn else None)
 
 
 def _render_preview(p, a1, a2, sc, lens, lens_info, step_regions, step_film, layers_fn, draw):
@@ -785,14 +808,12 @@ def render_array2d_app():
         _render_estimate(p, p_calc, layers_fn)
         refined = refined_inputs(st.session_state.array_layers, lens)
         refined_layers_fn = None if refined is None else (lambda: layers_fn(refined[0], refined[1]))
-        calc_th = st.session_state.get("calc_state", {}).get("thread")
         render_convergence_check(p_calc, _calc_args(p_calc), layers_fn, refined_layers_fn,
-                                 calc_running=(calc_th is not None and calc_th.is_alive()) or job_running('inv_job_2d'))
+                                 calc_running=s4_busy("calc_state", "inv_job_2d"))
 
     with t_inv:
         if t_inv.open:
-            conv_th = st.session_state.get("conv_state", {}).get("thread")
-            busy = any(t is not None and t.is_alive() for t in (calc_th, conv_th))
+            busy = s4_busy("calc_state", "conv_state")
             render_inverse_mie_tab(nk_namelist, float(np.real(complex(p['nk_env_fn'](550.0)))), p['subst_label'], p['nk_subst_fn'],
                                    blocked="計算または収束確認の実行中は使えない（メモリ）。" if busy else None)
 
@@ -805,7 +826,8 @@ def render_array2d_app():
     with t_res:
         if cs["result"] is None and not running and not cs["error"]:
             st.info("右下の「▶ 計算を実行」を押すと、ここに結果が出ます。")
-        _render_results(cs, p)
+        busy = s4_busy("calc_state", "conv_state", "inv_job_2d")
+        _render_results(cs, p, lambda qkey: _robust_spec(cs, qkey, busy))
         if sc and cs["result"] is not None:
             st.caption(f"{_supercell_label(sc)}（周期 {np.linalg.norm(A1):.0f}×{np.linalg.norm(A2):.0f} nm）・"
                        "R_total も確認", help="周期が長いと伝搬する回折次数が増えるので、R0（鏡面反射）だけでなく "

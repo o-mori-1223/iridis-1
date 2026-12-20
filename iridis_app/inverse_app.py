@@ -24,7 +24,7 @@ from RCWA2D.inverse.targets import PRESET_COLORS
 from RCWA2D.structure_builder import columns_to_layers
 
 from .column_calc import calc_1d
-from .common import build_nk_fn_map
+from .common import build_nk_fn_map, thread_alive
 from .log import get_logger
 
 TAB_INVERSE = '🎯 逆設計'
@@ -42,7 +42,9 @@ _INV_WIDTH_NM = 500.0   # エディタへ反映するときの列の幅（平ら
 _SEC_PER_WALL = 0.055
 
 # 入力欄の既定値。タブを離れると入力欄が描かれず Streamlit が値を捨てるので、控え（inv_saved）から戻す
-_DEFAULTS = {'inv_kind': 'color', 'inv_ignore_l': False, 'inv_agg': 'mean', 'inv_spec_angle': 0.0, 'inv_family': 'film',
+_PRESET_ICON = {'青': '🟦', '緑': '🟩', '黄': '🟨', '赤': '🟥'}
+
+_DEFAULTS = {'inv_kind': 'color', 'inv_ignore_l': False, 'inv_lmin': 0.0, 'inv_agg': 'mean', 'inv_spec_angle': 0.0, 'inv_family': 'film',
              'inv_mats': ['SiO2', 'TiO2'], 'inv_nmax': 8, 'inv_tmin': 20.0, 'inv_tmax': 300.0, 'inv_tstep': 1.0,
              'inv_total': 0.0, 'inv_pol': 'avg', 'inv_effort': 'standard', 'inv_tol': 0.0,
              'inv_gr_mats': ['TiO2'], 'inv_gr_p': (160, 400), 'inv_gr_h': (40, 300), 'inv_gr_wmin': 40.0, 'inv_gr_gap': 40.0,
@@ -53,7 +55,8 @@ _DEFAULTS = {'inv_kind': 'color', 'inv_ignore_l': False, 'inv_agg': 'mean', 'inv
              'inv_mie_d': (50, 300), 'inv_mie_h': (40, 300), 'inv_mie_gap': 20.0, 'inv_mie_aspect': 2.0,
              'inv_mie_side': 'none', 'inv_mie_wl': 380.0,
              'inv_mie_med_src': 'none', 'inv_mie_med_mat': 'SiO2', 'inv_mie_med_n': 1.45, 'inv_mie_med_k': 0.0,
-             'inv_mie_med_hm': 'top', 'inv_mie_med_ratio': 0.5, 'inv_mie_med_h': 200.0}
+             'inv_mie_med_hm': 'top', 'inv_mie_med_ratio': 0.5, 'inv_mie_med_h': 200.0,
+             'inv_mie_pref': 'none', 'inv_mie_eps': 2.0, 'inv_mie_eps_spec': 1.0}
 for _th, _on, _hex in _COLOR_ANGLES:
     _DEFAULTS.update({f'inv_use_{int(_th)}': _on, f'inv_hex_{int(_th)}': _hex})
 
@@ -92,7 +95,7 @@ def parse_spectrum_csv(data):
 
 
 def _set_preset(hex_):
-    """青・緑・赤のボタン: チェックの入った角度すべてに同じ色を入れる（どれも入っていなければ 0° に）。"""
+    """青・緑・黄・赤のボタン: チェックの入った角度すべてに同じ色を入れる（どれも入っていなければ 0° に）。"""
     ss = st.session_state
     angles = [int(th) for th, _, _ in _COLOR_ANGLES]
     on = [a for a in angles if ss.get(f'inv_use_{a}')]
@@ -161,7 +164,7 @@ def render_target():
     if kind == 'color':
         box = st.container(horizontal=True, vertical_alignment='center')
         for name, hx in PRESET_COLORS.items():
-            box.button(f'{ {"青": "🟦", "緑": "🟩", "赤": "🟥"}[name] } {name}', key=f'inv_preset_{name}', on_click=_set_preset, args=(hx,),
+            box.button(f'{_PRESET_ICON.get(name, "")} {name}', key=f'inv_preset_{name}', on_click=_set_preset, args=(hx,),
                        help=f'チェックの入った角度すべてを {hx} にする。そのあと下の欄で角度ごとに直せる。')
         angles, hexes = [], []
         for col, (theta, _, _) in zip(st.columns(3), _COLOR_ANGLES):
@@ -177,6 +180,10 @@ def render_target():
             ignore_l = st.checkbox('明るさは問わない（色相と彩度だけ合わせる）', key='inv_ignore_l',
                                    help='構造色は鮮やかでも暗くなりやすく、明るく鮮やかな色は反射率 ≤ 1 では出せないことがある。'
                                         'そのときは明るさを外すと色みの合う構造が見つかりやすい。')
+            lmin = st.number_input('明るさの下限 L*（0 なら下限なし）', 0.0, 100.0, step=1.0, key='inv_lmin',
+                                   help='どの角度でも L* がこれ以上になるよう探す（足りない L* 1 につき、ずれ ΔE₀₀ に 1 を足す）。'
+                                        '黄色は暗いとオリーブ色に見えるので、「明るさは問わない」と一緒に 60 程度を入れると、'
+                                        '色みを合わせつつ明るさも保てる。')
         with o2:
             agg = st.radio('角度が複数のとき', list(_AGG_LABEL), format_func=_AGG_LABEL.get, horizontal=True,
                            key='inv_agg', disabled=len(angles) < 2,
@@ -184,8 +191,14 @@ def render_target():
         if not angles:
             return None, '', '目標の色を 1 つ以上選んでください。'
         _target_preview(angles, hexes)
-        desc = '・'.join(f'{a:g}° {h}' for a, h in zip(angles, hexes)) + ('（明るさは問わない）' if ignore_l else '')
-        return ColorTarget(angles, hexes, ignore_lightness=ignore_l, aggregate=agg), desc, None
+        if PRESET_COLORS['黄'] in [h.lower() for h in hexes]:
+            st.caption('黄色は、500〜700 nm を広く反射しないと暗いオリーブ色になる。角度でも色がずれやすいので、'
+                       '0°・30°・60° のすべてに黄を入れて「一番ずれた角度」で探し、平らな多層膜なら材料に Silicon '
+                       '（青を吸収する）を入れると、どの角度でも黄が保たれやすい。')
+        desc = ('・'.join(f'{a:g}° {h}' for a, h in zip(angles, hexes)) + ('（明るさは問わない）' if ignore_l else '')
+                + (f'（L* ≥ {lmin:g}）' if lmin > 0 else ''))
+        return (ColorTarget(angles, hexes, ignore_lightness=ignore_l, aggregate=agg, min_lightness=float(lmin)),
+                desc, None)
 
     s1, s2 = st.columns([3, 1])
     with s1:
@@ -336,9 +349,7 @@ def _columns_settings(nk_namelist, target):
 
 
 # ---------------------------------------------------------------- 裏での探索
-def job_running(key):
-    job = st.session_state.get(key)
-    return job is not None and job['thread'].is_alive()
+job_running = thread_alive   # 逆設計の探索（session_state[key] = {'thread', ...}）が動いているか
 
 
 def start_job(key, meta, fn):
@@ -404,7 +415,8 @@ def render_progress(key):
 
 
 def target_meta(target, desc):
-    tgt = ({'hexes': list(target.hexes), 'angles_deg': list(target.angles_deg), 'ignore_lightness': target.ignore_lightness}
+    tgt = ({'hexes': list(target.hexes), 'angles_deg': list(target.angles_deg), 'ignore_lightness': target.ignore_lightness,
+            'min_lightness': float(target.min_lightness)}
            if target.kind == 'color' else {'wl_nm': target.wl_nm.tolist(), 'R': target.R.tolist(), 'angle_deg': target.angle_deg})
     return {'kind': target.kind, 'target': tgt, 'desc': desc, 'unit': 'ΔE₀₀' if target.kind == 'color' else 'RMSE %'}
 
@@ -496,8 +508,10 @@ def _s4_check(cand, res, nk_subst_fn, n_env):
         if res['kind'] == 'color':
             lab = cm.spectrum_to_lab(cm.to_cie_grid(wl, R))
             row['S4 の色'] = cm.xyz_to_hex(cm.spectrum_to_xyz(cm.to_cie_grid(wl, R)))
+            # 探索と同じずれ（明るさの下限があれば、L* の足りない分を足す。下限が無かった頃の記録は 0）
+            short = max(0.0, float(res['target'].get('min_lightness', 0.0)) - float(lab[0]))
             row['ΔE₀₀（S4）'] = float(cm.delta_e2000(lab, cm.hex_to_lab(res['target']['hexes'][i]),
-                                                     ignore_lightness=res['target']['ignore_lightness']))
+                                                     ignore_lightness=res['target']['ignore_lightness'])) + short
         else:
             row['RMSE %（S4）'] = float(100 * np.sqrt(np.mean((R - np.interp(wl, res['target']['wl_nm'],
                                                                          res['target']['R'])) ** 2)))
@@ -527,14 +541,73 @@ def _period_text(pc):
     return f'反射のピーク {pc["peak_nm"]:.0f} nm。粒子はそのままで周期だけ動かすと {moved}。{verdict}。'
 
 
+def _pref_value_text(feature, v):
+    """寸法の好みの値の表示（充填率は %、ほかは nm）。"""
+    name = runner.PREF_FEATURES.get(feature, (feature, ''))[0]
+    return f'{name} {100 * v:.0f}%' if feature == 'fill' else f'{name} {v:.6g} nm'
+
+
+def _pref_line(c, unit):
+    """候補 1 つの、寸法の好みについての 1 行（好みが無ければ空）。"""
+    p = c.get('pref')
+    if not p:
+        return ''
+    mark = '✅ 許容内' if p['within'] else '— 許容外'
+    s = f'{_pref_value_text(p["feature"], p["value"])}・{mark}'
+    if 'loss_check' in c:
+        s += (f'・NumBasis {c["norder_check"]} でも {unit} {c["loss_check"]:.2f}'
+              + ('' if c.get('converged', True) else '（⚠ 収束していない）'))
+    return s
+
+
+def _front_fig(front, cands, unit, pref):
+    """ずれと好みの値の兼ね合い: 2 段目で計算した候補（灰）、パレート前線（線）、細かく確かめた値、ε、結果の候補。"""
+    feat = front['feature']
+    sc = 100.0 if feat == 'fill' else 1.0
+    xl = runner.PREF_FEATURES.get(feat, (feat, ''))[0] + (' [%]' if feat == 'fill' else ' [nm]')
+    fig = go.Figure()
+    cl = np.asarray(front['cloud'], float).reshape(-1, 2)
+    fig.add_trace(go.Scatter(x=cl[:, 0] * sc, y=cl[:, 1], mode='markers', name=f'計算した候補（NumBasis {front["norder"]}）',
+                             marker=dict(color='rgba(140,140,140,.45)', size=6),
+                             hovertemplate=f'{xl} %{{x:.4g}}・{unit} %{{y:.2f}}<extra></extra>'))
+    pts = front['points']
+    fig.add_trace(go.Scatter(x=[p['value'] * sc for p in pts], y=[p['loss'] for p in pts], mode='lines+markers',
+                             name='兼ね合いの曲線（ほかに負けない候補）', line=dict(color='#d63a12', width=2),
+                             marker=dict(size=7), hovertemplate=f'{xl} %{{x:.4g}}・{unit} %{{y:.2f}}<extra></extra>'))
+    fine = [p for p in pts if p.get('loss_fine') is not None]
+    if fine:
+        fig.add_trace(go.Scatter(x=[p['value'] * sc for p in fine], y=[p['loss_fine'] for p in fine], mode='markers',
+                                 name=f'細かく確かめた値（NumBasis {front["norder_fine"]}）',
+                                 marker=dict(symbol='circle-open', size=13, line=dict(width=2, color='#141210')),
+                                 hovertemplate=f'{xl} %{{x:.4g}}・{unit} %{{y:.2f}}<extra></extra>'))
+    top = [c for c in cands if c.get('pref')][:_SHOW_CANDIDATES]
+    if top:
+        fig.add_trace(go.Scatter(x=[c['pref']['value'] * sc for c in top], y=[c['loss'] for c in top], mode='markers+text',
+                                 text=[f'#{k + 1}' for k in range(len(top))], textposition='top center',
+                                 name='結果の候補', marker=dict(symbol='diamond', size=9, color='#1f5fd0'),
+                                 hovertemplate=f'{xl} %{{x:.4g}}・{unit} %{{y:.2f}}<extra></extra>'))
+    fig.add_hline(y=front['eps'], line=dict(color='#2a8a3a', dash='dash'),
+                  annotation_text=f'許容するずれ ε = {front["eps"]:g}', annotation_position='top right')
+    ymax = max(3.0 * front['eps'], max([p['loss'] for p in pts], default=front['eps']) * 1.1)
+    _square_layout(fig, yaxis_range=[0, min(ymax, 30.0)])
+    fig.update_layout(xaxis_title=xl, yaxis_title=unit, legend=dict(orientation='h', yanchor='bottom', y=1.02, x=0, font=dict(size=11)))
+    fig.update_xaxes(autorange='reversed' if pref['direction'] == 'max' else True)
+    return fig
+
+
 def render_results(res, result_key, nk_subst_fn, n_env):
     cands = res['cands']
     unit = res['unit']
+    pref = res.get('preference')
     st.caption(f'{res["family_label"]}｜目標 {res["desc"]}・基板 {res["subst"]}・環境 n={res["n_env"]:g}・{_POL_LABEL[res["settings"]["pol"]]}・'
-               f'{res["step_nm"]:g} nm 単位・{res["elapsed_s"]:.0f} 秒（{res["finished_at"]}）' + ('・途中で停止' if res.get('stopped') else ''))
+               f'{res["step_nm"]:g} nm 単位・{res["elapsed_s"]:.0f} 秒（{res["finished_at"]}）' + ('・途中で停止' if res.get('stopped') else '')
+               + (f'・寸法の好み: {pref["label"]}（{unit} {pref["eps"]:g} 以内）' if pref else ''))
     if not cands:
         st.warning('候補がありません（すぐに停止したなど）。')
         return
+    if pref and not any(c.get('pref', {}).get('within') for c in cands):
+        st.info(f'{unit} {pref["eps"]:g} 以内（で、細かい計算でも収束している）候補が見つからなかったので、ずれの小さい順に'
+                '並べています。ε を大きくするか、寸法の範囲を見直してください。')
     best = cands[0]['loss']
     if res['kind'] == 'color' and best > 5:
         st.warning(f'一番近い構造でも ΔE₀₀ = {best:.1f} です。明るく鮮やかな色は、反射率 ≤ 1 の制約で出せないことが'
@@ -551,12 +624,21 @@ def render_results(res, result_key, nk_subst_fn, n_env):
             text = (f'{"・".join(c["pair"])}｜{c["n_layers"]} 層・総 {c["total_nm"]:.7g} nm  \n'
                     f'<span style="font-size:12px;opacity:.8">上から {_layers_text(c["layers"])}</span>')
         else:
+            pl = _pref_line(c, unit)
             text = (f'{c["summary"]}  \n<span style="font-size:12px;opacity:.8">NumBasis {c["norder"]} の値'
-                    + (f'（{c["norder_coarse"]} では {c["loss_coarse"]:.2f}）' if 'loss_coarse' in c else '') + '</span>')
+                    + (f'（{c["norder_coarse"]} では {c["loss_coarse"]:.2f}）' if 'loss_coarse' in c else '') + '</span>'
+                    + (f'  \n<span style="font-size:12px">{pl}</span>' if pl else ''))
         c4.markdown(text, unsafe_allow_html=True)
     if res['kind'] == 'color':
         st.caption('色の四角は、左が目標、→ の右が見つけた構造の色（角度ごと）。同じ色になる構造は何通りもあるので、'
                    '作りやすいものを選ぶとよい。')
+    front = next((c['front'] for c in cands if c.get('front')), None)
+    if pref and front and front['points']:
+        st.markdown(f'**{pref["label"]}とずれの兼ね合い**')
+        st.plotly_chart(_front_fig(front, cands, unit, pref), key=result_key + '_front', width='content')
+        st.caption('灰色は探索の途中で計算した候補、赤い線は「ずれも好みの値も、ほかの候補に負けていない」候補をつないだもの'
+                   '（左ほど好みに近い）。黒い輪は細かい計算で確かめた値で、線より上にずれていれば、途中の計算が甘く見積もっていた分。'
+                   'ε の線より下で一番好みに寄った候補が #1 になる。')
 
     st.divider()
     n_show = min(len(cands), _SHOW_CANDIDATES)

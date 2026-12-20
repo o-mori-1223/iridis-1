@@ -97,11 +97,15 @@ class Particles:
             raise ValueError(f'周期の範囲がありません（下限 {lo:g} nm、上限 {hi:.0f} nm）。')
         self.label = f'{material} の' + ('円柱' if shape == 'disk' else '球')
         self.variables = [Var('P', '周期', lo, hi, step), Var('D', '直径', float(diameter[0]), min(float(diameter[1]), hi - gap_min), step)]
+        # check_level: 寸法の好みがあるとき、最後に残った候補の収束を確かめる次数（3 段目より細かく）。
+        # すき間が狭いと、NumBasis 201 でも値が定まらないことがある（青・周期 160・直径 133 nm で 49→441 の間ずっと増えた）
         if shape == 'disk':
             self.variables.append(Var('H', '高さ', float(height[0]), float(height[1]), step))
             self.levels = (Level(49), Level(121), Level(201, cie_stride=2, n_wl_max=41))
+            self.check_level = Level(301, cie_stride=2, n_wl_max=41)
         else:
             self.levels = (Level(49, n_slices=8), Level(81, n_slices=10), Level(121, n_slices=16, cie_stride=2, n_wl_max=41))
+            self.check_level = Level(201, n_slices=16, cie_stride=2, n_wl_max=41)
 
     def project(self, X):
         X = np.atleast_2d(np.asarray(X, float)).copy()
@@ -134,6 +138,13 @@ class Particles:
 
     def geometry(self, x, level):
         return self._geometry(*self._values(x), level)
+
+    def features(self, x):
+        """寸法の好み（runner.Preference）に使う値。すき間 = 周期 − 直径（describe の「すき間」と同じ）、
+        充填率 = 粒子の断面積 ÷ 単位胞の面積（0〜1）。球の高さは直径。"""
+        P, D, H = self._values(x)
+        cell = P * P * (np.sqrt(3.0) / 2.0 if self.lattice == 'hex' else 1.0)
+        return {'gap': P - D, 'pitch': P, 'diameter': D, 'height': H, 'fill': np.pi * D * D / 4.0 / cell}
 
     def describe(self, x):
         P, D, H = self._values(x)

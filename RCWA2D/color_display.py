@@ -1,7 +1,7 @@
 """スウォッチ・角度チャート・スペクトルチャートを、参考ツール
 `Gsolver'S COLOR.html`（プロジェクトルート直下）と見た目・機能を完全に統一した
 生HTML/JSで描画する。ロジックはそのHTMLファイルからほぼ検証済みの移植
-（`color_display_template.html`参照。差分はそのファイル内のDEVIATIONコメント3箇所のみ）。
+（`color_display_template.html`参照。差分はそのファイル内のDEVIATIONコメント4箇所のみ。4 つ目は sRGB の色域外の色見本に「色域外」と付ける印）。
 
 Streamlitのst.color_picker/Plotlyは寸法・スタイルが固定でHTML版と揃えられない
 ため、st.iframe()で完全に独立したiframeとして埋め込む（2026-11-05 に、非推奨になった
