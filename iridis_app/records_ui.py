@@ -643,7 +643,22 @@ def _robust_spec(row, comp):
         if diffs else "")
     return color_robust.panel_spec(row["mode"], f"rec_{row['id']}_{comp}",
                                    lambda: color_robust.ctx_from_record(row, comp),
-                                   busy=s4_busy("calc_state", "conv_state", "inv_job_2d", "inv_job_1d"), note=note)
+                                   busy=s4_busy("calc_state", "conv_state", "inv_job_2d", "inv_job_1d", "res_job"), note=note)
+
+
+def _render_saved_resonance(row):
+    """2D の記録に入っている「🔬 共鳴の解析」の結果（孤立した球の Mie は、今の nk ファイルで計算し直して重ねる）。"""
+    from RCWA2D.material_spec import resolve_nk_fn
+    from .resonance_app import render_saved
+    saved = row["result"]["resonance"]
+    nk_fn, n_env = None, 1.0
+    try:
+        nk_fn = resolve_nk_fn(saved["spectrum"]["material"]) if saved.get("spectrum") else None
+        env = (row.get("params") or {}).get("env_spec", 1.0)
+        n_env = float(np.real(complex(resolve_nk_fn(env)(550.0))))
+    except Exception:   # 材料が今は無い・記録の形が古い: 孤立した球は出さない
+        nk_fn = None
+    render_saved(saved, nk_fn, n_env)
 
 
 def _render_detail(store, row, user, projects):
@@ -675,6 +690,9 @@ def _render_detail(store, row, user, projects):
     comp = _render_result_like_calc(row)
     st.divider()
     render_panel(design_from_record(row, comp), f"rec_{row['id']}", robust=_robust_spec(row, comp))
+    if (row.get("result") or {}).get("resonance"):
+        st.divider()
+        _render_saved_resonance(row)
 
     d1, d2 = st.columns(2)
     with d1:
