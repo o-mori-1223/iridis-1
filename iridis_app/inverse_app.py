@@ -422,6 +422,21 @@ def target_meta(target, desc):
 
 
 # ---------------------------------------------------------------- 構造へ反映
+def _can_analyze(cand):
+    """2D の粒子の配列の候補で、共鳴の解析にかけられるもの（粒子の層が 1 つ）か。"""
+    from .resonance_app import find_particle
+    ap = cand.get('apply') or {}
+    return ap.get('mode') == '2d' and find_particle(ap['array_layers'])[0] is not None
+
+
+def _analyze_candidate(cand):
+    """候補を構造に反映して、共鳴の解析のタブを開く。"""
+    from .common import TAB_KEYS
+    from .resonance_app import TAB_RESONANCE
+    _apply_to_editor(cand)
+    st.session_state[TAB_KEYS['2d']] = TAB_RESONANCE
+
+
 def _apply_to_editor(cand):
     """見つけた構造を編集画面へ書き込む（on_click なので入力欄が作られる前に書ける）。id は新しく振る。"""
     ss = st.session_state
@@ -655,6 +670,9 @@ def render_results(res, result_key, nk_subst_fn, n_env):
             st.dataframe(pd.DataFrame(cand['dims'], columns=['寸法', '値 [nm]']), hide_index=True, width='stretch')
         st.button('この構造を「🧱 構造」に反映', key=result_key + '_apply', type='primary', on_click=_apply_to_editor, args=(cand,),
                   help='いま編集中の構造を、見つけた構造に置き換える。そのあとふだんの計算・表示ができる。')
+        if _can_analyze(cand):
+            st.button('🔬 この候補を解析', key=result_key + '_analyze', on_click=_analyze_candidate, args=(cand,),
+                      help='構造に反映して「🔬 共鳴の解析」を開く（どの共鳴の色か・回折が効いているかを見る）。')
         if cand['family'] == 'film' and st.button('S4 で確かめる', key='inv_s4'):
             with st.spinner('S4 で計算中…'):
                 st.session_state['inv_s4_rows'] = (id(cand), _s4_check(cand, res, nk_subst_fn, n_env))

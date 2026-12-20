@@ -87,6 +87,13 @@ for _f in ('s4l_set_material', 's4l_add_layer', 's4l_add_layer_copy', 's4l_set_r
            's4l_set_frequency', 's4l_set_excitation_planewave', 's4l_get_power_flux_by_order',
            's4l_set_polarization_decomposition', 's4l_set_verbosity', 's4l_set_polarization_options'):
     getattr(_lib, _f).restype = _i
+# 場と層ごとの電力（共鳴の解析で使う）。シムを通さず S4.h の関数を直接呼ぶ（libs4lab.so が公開している）
+_lib.S4_Simulation_GetLayerByName.restype = _i
+_lib.S4_Simulation_GetLayerByName.argtypes = [_p, _s]
+_lib.S4_Simulation_GetPowerFlux.restype = _i
+_lib.S4_Simulation_GetPowerFlux.argtypes = [_p, _i, _c_double_p, _c_double_p]
+_lib.S4_Simulation_GetFieldPlane.restype = _i
+_lib.S4_Simulation_GetFieldPlane.argtypes = [_p, _c_int_p, _c_double_p, _c_double_p, _c_double_p]
 
 # S4_internal.h の Solution error codes
 _ERRORS = {
@@ -256,6 +263,43 @@ class Simulation:
             P, n = self._power_flux(Layer, zOffset)
         return tuple((complex(P[4*i], P[4*i + 2]), complex(P[4*i + 1], P[4*i + 3]))
                      for i in range(n))
+
+    # ------------------------------------------------------------ 場（共鳴の解析）
+    # 座標は µm。z は一番上の層（厚さ 0 の環境の層）の上面を 0 として下向きに増える。
+    def _layer_id(self, Layer):
+        i = _lib.S4_Simulation_GetLayerByName(self._S, _b(Layer))
+        if i < 0:
+            raise RuntimeError(f"GetPowerFlux: layer not found: {Layer}")
+        return i
+
+    def GetPowerFlux(self, Layer, zOffset=0.0):
+        """層の上面から zOffset の高さを通る電力 → (forward, backward)（complex。実部が電力、
+        backward の実部は上向きの電力で負）。GetPowerFluxByOrder の全次数の和と同じ値。"""
+        off = ctypes.c_double(float(zOffset))
+        P = (ctypes.c_double * 4)()
+        _check('GetPowerFlux', _lib.S4_Simulation_GetPowerFlux(self._S, self._layer_id(Layer), ctypes.byref(off), P))
+        return complex(P[0], P[2]), complex(P[1], P[3])
+
+    def GetFields(self, x, y, z):
+        """1 点の (E, H)（各 complex の 3 成分 (x, y, z)）。"""
+        nxy = (ctypes.c_int * 2)(1, 1)
+        r = (ctypes.c_double * 3)(float(x), float(y), float(z))
+        E, H = (ctypes.c_double * 6)(), (ctypes.c_double * 6)()
+        _check('GetFields', _lib.S4_Simulation_GetFieldPlane(self._S, nxy, r, E, H))
+        return (tuple(complex(E[2*c], E[2*c + 1]) for c in range(3)),
+                tuple(complex(H[2*c], H[2*c + 1]) for c in range(3)))
+
+    def GetFieldsOnGrid(self, z, NumSamples):
+        """高さ z の面の単位胞全体の (E, H)。点 (i, j) は r = (i/nu)·a1 + (j/nv)·a2（原点から）。
+        戻り値は (E, H) で、それぞれ平らな complex のリスト（長さ 3·nu·nv、並びは 3·(i + j·nu) + 成分）。
+        S4 はここでブロッホの位相 exp(i k∥·r) を掛けない（斜め入射では呼び出し側で掛ける）。
+        nu, nv は使う回折次数の範囲より十分大きくすること（はみ出した次数は捨てられる）。"""
+        nu, nv = int(NumSamples[0]), int(NumSamples[1])
+        nxy = (ctypes.c_int * 2)(nu, nv)
+        r = (ctypes.c_double * 3)(0.0, 0.0, float(z))
+        E, H = (ctypes.c_double * (6 * nu * nv))(), (ctypes.c_double * (6 * nu * nv))()
+        _check('GetFieldsOnGrid', _lib.S4_Simulation_GetFieldPlane(self._S, nxy, r, E, H))
+        return E, H
 
 
 def New(Lattice, NumBasis):

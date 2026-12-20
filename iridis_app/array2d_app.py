@@ -39,6 +39,8 @@ from .inverse_mie_app import render_inverse_mie_tab
 from .log import ProgressLog, fmt_bytes, get_logger, heartbeat
 from .materials_ui import render_add_material
 from .records import to_jsonable
+from . import resonance_app
+from .resonance_app import TAB_RESONANCE
 from .records_ui import consume_autorun, render_restore_notice, render_save_panel
 
 _SWATCH_THETA_DEG = np.array([0.0, 30.0, 60.0])
@@ -434,7 +436,7 @@ def _calc_controls(p, layers_fn, msg, snapshot_fn=None):
     with bar:
         rc1, rc2 = st.columns(2)
         with rc1:
-            conv_alive = s4_busy("conv_state", "inv_job_2d")   # 収束確認・逆設計と同時に走らせない（メモリ）
+            conv_alive = s4_busy("conv_state", "inv_job_2d", "res_job")   # 収束確認・逆設計と同時に走らせない（メモリ）
             calc_requested = st.button("▶ 計算を実行", type="primary", disabled=th_alive or conv_alive,
                                        width="stretch", on_click=show_result_tab, args=("2d",),
                                        help="収束確認・逆設計の実行中は使えない。" if conv_alive else None)
@@ -746,7 +748,8 @@ def render_array2d_app():
     nn_dist = nearest_neighbor_dist_nm(a1, a2)
     notice = st.container()   # 構造を作れないときのエラー（どのタブを開いていても見えるようにタブの上）
 
-    t_struct, t_prev, t_check, t_res, t_inv = main_tabs("2d", [TAB_STRUCT, TAB_PREVIEW, TAB_CHECK, TAB_RESULT, TAB_INVERSE])
+    t_struct, t_prev, t_check, t_res, t_inv, t_mie = main_tabs("2d", [TAB_STRUCT, TAB_PREVIEW, TAB_CHECK, TAB_RESULT,
+                                                                   TAB_INVERSE, TAB_RESONANCE])
     with t_struct:
         status = st.container()
         e_layers, e_step, e_lens, e_sc = st.tabs(["層構成", "🪜 基板段差", "🔭 レンズ状の凹凸", "⭕ 周期領域・円柱"])
@@ -809,11 +812,11 @@ def render_array2d_app():
         refined = refined_inputs(st.session_state.array_layers, lens)
         refined_layers_fn = None if refined is None else (lambda: layers_fn(refined[0], refined[1]))
         render_convergence_check(p_calc, _calc_args(p_calc), layers_fn, refined_layers_fn,
-                                 calc_running=s4_busy("calc_state", "inv_job_2d"))
+                                 calc_running=s4_busy("calc_state", "inv_job_2d", "res_job"))
 
     with t_inv:
         if t_inv.open:
-            busy = s4_busy("calc_state", "conv_state")
+            busy = s4_busy("calc_state", "conv_state", "res_job")
             render_inverse_mie_tab(nk_namelist, float(np.real(complex(p['nk_env_fn'](550.0)))), p['subst_label'], p['nk_subst_fn'],
                                    blocked="計算または収束確認の実行中は使えない（メモリ）。" if busy else None)
 
@@ -826,11 +829,25 @@ def render_array2d_app():
     with t_res:
         if cs["result"] is None and not running and not cs["error"]:
             st.info("右下の「▶ 計算を実行」を押すと、ここに結果が出ます。")
-        busy = s4_busy("calc_state", "conv_state", "inv_job_2d")
+        busy = s4_busy("calc_state", "conv_state", "inv_job_2d", "res_job")
         _render_results(cs, p, lambda qkey: _robust_spec(cs, qkey, busy))
+        if cs["result"] is not None and not sc and lens is None and not step_regions:
+            st.caption(resonance_app.anomaly_caption(p, a1, a2, float(np.atleast_1d(cs["theta_deg_ar"])[0])))
         if sc and cs["result"] is not None:
             st.caption(f"{_supercell_label(sc)}（周期 {np.linalg.norm(A1):.0f}×{np.linalg.norm(A2):.0f} nm）・"
                        "R_total も確認", help="周期が長いと伝搬する回折次数が増えるので、R0（鏡面反射）だけでなく "
                                               "R_total（全次数の合計）も見る。")
         if cs["result"] is not None and cs.get("record") and not running:
-            render_save_panel("2d", _record_payload(cs))
+            payload = _record_payload(cs)
+            res = None if (sc or lens is not None or step_regions) else resonance_app.saved_payload(
+                p, a1, a2, st.session_state.array_layers)
+            if res:
+                payload["result"]["resonance"] = res
+            render_save_panel("2d", payload)
+
+    with t_mie:
+        if t_mie.open or resonance_app.job_running():
+            resonance_app.render_resonance_tab(
+                p, a1, a2, st.session_state.array_layers, lens, step_regions, sc,
+                refined[0] if refined is not None and refined[1] is None else None,
+                s4_busy("calc_state", "conv_state", "inv_job_2d"), cs)
