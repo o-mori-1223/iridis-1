@@ -1,5 +1,7 @@
 """2D モードの「🎯 逆設計」のタブ: Mie 共鳴の粒子（誘電体の円柱・球を 1 段、正方・六方格子に並べたもの）を、目標の
 色や反射スペクトルから探す。回折が出ない周期に限る（RCWA2D/inverse/families/particles.py）。"""
+from dataclasses import asdict
+
 import numpy as np
 import streamlit as st
 
@@ -17,6 +19,36 @@ _SIDE = {'none': '制限しない', 'env': '空気側には出ない（基板側
 _MED_SRC = {'none': 'なし（環境）', 'nk': 'nk ファイル', 'custom': 'n, k を入力'}
 _MED_HEIGHT = {'top': '粒子の上端まで', 'ratio': '粒子の高さの割合', 'nm': '高さを指定'}
 _SUBST_LABEL = '基板と同じ'
+# 寸法の好み: キー → (表示, 特徴量, 向き)。'none' なら今までどおり（ずれだけで並べる）
+_PREF = {'none': ('なし（ずれだけで選ぶ）', None, None), 'gap_min': ('すき間を小さく', 'gap', 'min'),
+         'gap_max': ('すき間を大きく', 'gap', 'max'), 'height_min': ('高さを低く', 'height', 'min'),
+         'pitch_min': ('周期を短く', 'pitch', 'min'), 'fill_max': ('充填率を大きく', 'fill', 'max')}
+
+
+def _preference_settings(shape):
+    """「寸法の好み」の入力欄 → runner.Preference（なしなら None）。"""
+    ss = st.session_state
+    spectrum = ss.get('inv_kind') == 'spectrum'
+    c1, c2 = st.columns([3, 2])
+    with c1:
+        key = st.selectbox('寸法の好み', list(_PREF), format_func=lambda k: _PREF[k][0], key='inv_mie_pref',
+                           help='ずれが右の「許容するずれ ε」以内に収まる候補の中で、この向きに一番寄ったものを選ぶ'
+                                '（ε 以内の候補が無ければ、今までどおりずれの小さい順）。探索の途中でも、この向きへ寸法を寄せる'
+                                '段階が入るので、時間は 2〜3 割長くなる。\n\n'
+                                '最後に残った候補は、さらに細かい計算（円柱は NumBasis 301）でも確かめる。すき間が狭いと値が'
+                                '定まらないことがあり、2 つの値の差が ΔE₀₀ 1 を超える候補は「収束していない」として許容内から外す。')
+    if key == 'none':
+        return None
+    if key == 'height_min' and shape == 'sphere':
+        st.caption('球の高さは直径なので、「高さを低く」は直径を小さくする向きになります。')
+    with c2:
+        if spectrum:
+            eps = st.number_input('許容するずれ ε（RMSE %）', 0.1, 50.0, step=0.5, key='inv_mie_eps_spec')
+        else:
+            eps = st.number_input('許容するずれ ε（ΔE₀₀）', 0.1, 50.0, step=0.5, key='inv_mie_eps',
+                                  help='ΔE₀₀ の目安: 1 未満 = 並べても差がほぼ分からない、2〜3 = 並べると分かる。')
+    _, feat, direction = _PREF[key]
+    return runner.Preference(feat, direction, float(eps))
 
 
 def _medium_settings(nk_namelist):
@@ -97,6 +129,7 @@ def _settings(nk_namelist, target, n_env, nk_subst_fn):
                                  disabled=side == 'none',
                                  help='目の感度が低い 380〜430 nm の回折を許すと、周期を少し長くできる。')
     medium = _medium_settings(nk_namelist)
+    pref = _preference_settings(shape)
     pol, effort, tol = ia.render_common_settings()
     if not mats:
         return mats, None, None, '粒子の材料を 1 つ以上選んでください。'
@@ -121,7 +154,7 @@ def _settings(nk_namelist, target, n_env, nk_subst_fn):
     else:
         st.caption(f'回折が出ない周期の上限: {fams[0].p_limit:.0f} nm（{"・".join(f"{a:g}°" for a in target.angles)}、'
                    f'{_LATTICE[lattice]}）。{rng}')
-    s = runner.Settings(pol=pol, effort=effort, tol=tol)
+    s = runner.Settings(pol=pol, effort=effort, tol=tol, preference=pref)
     ia.time_caption(fams, target, s)
     return mats, fams, s, None
 
@@ -149,8 +182,11 @@ def render_inverse_mie_tab(nk_namelist, n_env, subst_label, nk_subst_fn, blocked
                     nk[m] = resolve_nk_fn(m)
         ss = st.session_state
         med = fams[0].medium
+        pref = settings.preference
         meta = {**ia.target_meta(target, desc), 'subst': subst_label, 'n_env': float(np.real(n_env)), 'materials': list(mats),
-                'settings': vars(settings).copy(), 'step_nm': float(ss['inv_tstep']), 'family': fams[0].name,
+                'settings': {**vars(settings), 'preference': asdict(pref) if pref is not None else None},
+                'preference': ({**asdict(pref), 'label': pref.label()} if pref is not None else None),
+                'step_nm': float(ss['inv_tstep']), 'family': fams[0].name,
                 'family_label': f'Mie 共鳴の{_SHAPE[ss["inv_mie_shape"]]}（{_LATTICE[ss["inv_mie_lattice"]]}）'
                                 + (f'・{med.label()}' if med is not None else '')}
         ia.start_job('inv_job_2d', meta, lambda cb, stop: runner.search(fams, target, nk, n_env, nk_subst_fn, settings,
