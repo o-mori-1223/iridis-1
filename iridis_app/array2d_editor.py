@@ -11,7 +11,7 @@ from .array2d_model import (hcylinder_footprint_nm, hcylinder_overlaps, layer_th
 _SUBST_SAME_LABEL = '基板と同じ'
 _ENV_SAME_LABEL = '環境と同じ'
 _TYPE_LABEL = {'film': '平坦膜', 'disk': '円盤', 'sphere': '球', 'hemisphere': '半球',
-               'hcylinder': '横倒しシリンダー', 'pair': 'ペア繰り返し'}
+               'hcylinder': '横倒しシリンダー', 'pair': 'ペア繰り返し', 'opal': 'フォトニック結晶（球を最密に積んだもの）'}
 
 
 def _default(nk_namelist, name):
@@ -32,7 +32,7 @@ def material_selectbox(nk_namelist, label, cur_value, key, allow_env_same=False,
 
 _MEDIUM_SOURCE = {'none': 'なし（環境）', 'nk': 'nk ファイル', 'custom': 'n, k を入力'}
 _MEDIUM_HEIGHT = {'top': '粒子の上端まで', 'nm': '高さを指定'}
-_PART_NAME = {'disk': '円盤', 'sphere': '球', 'hemisphere': '半球', 'hcylinder': 'シリンダー'}
+_PART_NAME = {'disk': '円盤', 'sphere': '球', 'hemisphere': '半球', 'hcylinder': 'シリンダー', 'opal': 'フォトニック結晶'}
 
 
 def default_medium(nk_namelist, bg_material=ENV_MATERIAL):
@@ -191,9 +191,78 @@ def _render_hcylinder(lyr, nk_namelist, a1, a2):
     _render_medium(lyr, nk_namelist)
 
 
+def _render_opal(lyr, nk_namelist, a1, a2):
+    """フォトニック結晶（球を最密に積んだもの。積み方は ABAB・ABCABC・自由な並び）の編集ウィジェット。"""
+    from RCWA2D.rcwa_s4_array2d_backend import OPAL_STACKINGS, opal_layer_spacing_nm, opal_sequence
+    lid = lyr['id']
+    a = float(np.linalg.norm(a1))
+    hexagonal = abs(float(np.linalg.norm(a2)) - a) < 1e-6 * a and abs(float(a1 @ a2) / a ** 2 - 0.5) < 1e-6
+    if not hexagonal:
+        st.error('フォトニック結晶は六方格子でだけ作れます。サイドバーの「格子」で「六方格子」を選んでください'
+                 '（格子定数 a = 球の間隔）。')
+    lyr['a_nm'] = a
+    gc1, gc2, gc3 = st.columns(3)
+    with gc1:
+        lyr['material'] = material_selectbox(nk_namelist, '球の材質', lyr.get('material', ''), f'al_mat_{lid}')
+    with gc2:
+        close = st.checkbox('最密（直径 = 格子定数 a）', value=bool(lyr.get('close_packed', True)), key=f'al_op_close_{lid}',
+                            help='球どうしが接する。外すと、直径を a より小さくした（すき間の広い）面心立方の並び方になる。')
+        lyr['close_packed'] = close
+    with gc3:
+        if close:
+            lyr['radius_nm'] = a / 2.0
+            st.number_input('直径 [nm]', 1.0, 5000.0, a, 1.0, key=f'al_op_d_fixed_{lid}', disabled=True,
+                            help='最密なので、サイドバーの格子定数 a と同じ。')
+        else:
+            d = st.number_input('直径 [nm]', 1.0, 5000.0, min(2.0 * float(lyr.get('radius_nm', a / 2)), a), 1.0,
+                                key=f'al_op_d_{lid}', help='格子定数 a（サイドバー）以下。')
+            lyr['radius_nm'] = d / 2.0
+    cur = str(lyr.get('stacking', 'ABC'))
+    sc1, sc2 = st.columns([3, 2])
+    with sc1:
+        opts = list(OPAL_STACKINGS) + ['custom']
+        mode = st.segmented_control(
+            '積み方', opts, format_func=lambda k: OPAL_STACKINGS.get(k, '並びを入力'), required=True,
+            default=cur if cur in OPAL_STACKINGS else 'custom', key=f'al_op_stk_{lid}',
+            help='球の層を、下の層のくぼみに収まるように積む。くぼみは 2 種類あるので、各層の位置は A・B・C の 3 つ。\n\n'
+                 'ABAB（hcp）: 2 層で 1 周期。断面は大きい円と小さい円が 1 段ずつ交互で分かりやすい。\n\n'
+                 'ABCABC（fcc）: 3 層で 1 周期。コロイドの球が自然に集まったオパールは、主にこの形（わずかに安定）。\n\n'
+                 '並びを入力: ABACBC など。実際の試料に多い、積み方の乱れ（ランダム積み）を試せる。\n\n'
+                 'どれも層の間隔・充填率が同じなので、垂直の Bragg 反射の波長は同じ。斜めの色や散乱が違う。') or 'ABC'
+    with sc2:
+        if mode == 'custom':
+            seq = st.text_input('並び（下から）', cur if cur not in OPAL_STACKINGS else 'ABACBC', key=f'al_op_seq_{lid}',
+                                help='A・B・C を並べる。層の数が多ければくり返す。続く 2 層は違う文字に。')
+            lyr['stacking'] = seq.strip().upper().replace(' ', '') or 'ABC'
+        else:
+            lyr['stacking'] = mode
+    hc1, hc2 = st.columns(2)
+    with hc1:
+        lyr['n_layers'] = st.number_input('球の層の数', 1, 60, int(lyr.get('n_layers', 6)), 1, key=f'al_op_n_{lid}')
+    with hc2:
+        lyr['dz_nm'] = st.number_input('切る厚さ Δz [nm]', 1.0, 50.0, float(lyr.get('dz_nm', 10.0)), 1.0,
+                                       key=f'al_op_dz_{lid}',
+                                       help='上下の球がかみ合うので、フォトニック結晶全体をこの厚さ以下の薄い層に切って、各層に入る球の'
+                                            '断面（円）を S4 に渡す。小さいほど正確で遅い。10 nm 前後から始め、収束確認で半分にして確かめる。')
+    lyr['thickness_nm'] = particle_height_nm(lyr)
+    d111 = opal_layer_spacing_nm(a)
+    f = np.pi / (3 * np.sqrt(2)) * (2 * lyr['radius_nm'] / a) ** 3
+    st.caption(f"層の間隔 {d111:.0f} nm（= a√(2/3)）・全体の高さ {lyr['thickness_nm']:.0f} nm・球の体積の割合 {f * 100:.0f}%"
+               f"・S4 に渡す層 約 {int(np.ceil(lyr['thickness_nm'] / lyr['dz_nm']))} 層")
+    try:
+        st.caption('層の位置（下から）: ' + ' '.join(opal_sequence(lyr['stacking'], lyr['n_layers'])))
+    except ValueError as e:
+        st.error(str(e))
+    if 2 * lyr['radius_nm'] > a * (1 + 1e-9):
+        st.error('直径が格子定数 a より大きく、隣の球と重なります。')
+    _render_medium(lyr, nk_namelist)
+
+
 def _render_layer(lyr, nk_namelist, nn_dist_nm, a1, a2):
     lid = lyr['id']
-    if lyr['type'] == 'hcylinder':
+    if lyr['type'] == 'opal':
+        _render_opal(lyr, nk_namelist, a1, a2)
+    elif lyr['type'] == 'hcylinder':
         _render_hcylinder(lyr, nk_namelist, a1, a2)
     elif lyr['type'] == 'film':
         fc1, fc2 = st.columns(2)
@@ -256,6 +325,9 @@ def _new_array_layer(kind, nk_namelist):
         new.update(material=mat_a, bg_material=ENV_MATERIAL, thickness_nm=100.0, radius_nm=150.0)
     elif kind in ('sphere', 'hemisphere'):
         new.update(material=mat_a, bg_material=ENV_MATERIAL, radius_nm=150.0, n_slices=20)
+    elif kind == 'opal':
+        new.update(material=_default(nk_namelist, 'SiO2'), bg_material=ENV_MATERIAL, radius_nm=125.0, n_layers=6,
+                   dz_nm=10.0, close_packed=True, stacking='AB')
     elif kind == 'hcylinder':
         new.update(material=mat_a, bg_material=ENV_MATERIAL, radius_nm=100.0, length_nm=400.0, axis='x',
                    infinite=False, n_slices=20, thickness_nm=200.0)
@@ -279,10 +351,10 @@ def render_layer_stack_editor(nk_namelist, nn_dist_nm, a1, a2):
         st.session_state._array_layer_id = 1
 
     _al_add = _al_rm = _al_mv = None
-    for col, (label, kind) in zip(st.columns(6), (('＋ 平坦膜を追加', 'film'), ('＋ 円盤層を追加', 'disk'),
+    for col, (label, kind) in zip(st.columns(7), (('＋ 平坦膜を追加', 'film'), ('＋ 円盤層を追加', 'disk'),
                                                    ('＋ 球層を追加', 'sphere'), ('＋ 半球層を追加', 'hemisphere'),
                                                    ('＋ 横倒しシリンダー', 'hcylinder'),
-                                                   ('＋ ペア繰り返しを追加', 'pair'))):
+                                                   ('＋ ペア繰り返しを追加', 'pair'), ('＋ フォトニック結晶', 'opal'))):
         with col:
             if st.button(label):
                 _al_add = kind

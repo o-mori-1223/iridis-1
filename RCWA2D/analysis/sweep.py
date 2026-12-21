@@ -58,3 +58,31 @@ def anomaly_lines(values, lattice_of, n_env, n_sub_fn, theta_deg, phi_deg, wls):
             ra = rayleigh_anomalies(a1, a2, n_env, n_side, theta_deg, phi_deg, (min(wls), max(wls)), max_order=2)
             out[side].append(ra[0]['wl'] if ra else None)
     return out
+
+
+def resonance_lines(infos, wls, theta_deg, phi_deg, n_env, n_sub_fn):
+    """振った値ごとの、地図に重ねる線の波長（範囲に無ければ None）:
+    'MD'・'ED'（孤立した同じ体積の球の、一番長波長の山）、'bragg'（オパールの (111) の Bragg 反射）、
+    'env'・'sub'（空気側・基板側の一番長い回折の境目）。
+    infos: [{'a1', 'a2'（nm）, 'd_eq'（同じ体積の球の直径）, 'n_sphere'・'n_bg'（波長 → 屈折率の関数）,
+             'opal': (a_nm, radius_nm) or None}, …]。"""
+    from .lattice import bragg_opal
+    wl = np.arange(min(wls), max(wls) + 0.5, 2.0)
+    lo, hi = min(wls), max(wls)
+    out = {k: [] for k in ('MD', 'ED', 'bragg', 'env', 'sub')}
+    for info in infos:
+        n_sph = np.array([complex(info['n_sphere'](w)) for w in wl])
+        n_bg = np.array([float(np.real(complex(info['n_bg'](w)))) for w in wl])
+        C = multipole_cross_sections(n_sph, info['d_eq'], wl, n_bg)
+        for key in ('MD', 'ED'):
+            p = peaks(wl, C[key])
+            out[key].append(p[-1] if p else None)
+        b = None
+        if info.get('opal'):
+            a, r = info['opal']
+            b = bragg_opal(a, r, info['n_sphere'], info['n_bg'], n_env, theta_deg)
+        out['bragg'].append(b if b is not None and lo <= b <= hi else None)
+        for side, n_side in (('env', n_env), ('sub', n_sub_fn)):
+            ra = rayleigh_anomalies(info['a1'], info['a2'], n_env, n_side, theta_deg, phi_deg, (lo, hi), max_order=2)
+            out[side].append(ra[0]['wl'] if ra else None)
+    return out

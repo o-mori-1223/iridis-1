@@ -41,7 +41,7 @@ def perturb_2d(array_layers, kind, d):
     for lyr in out:
         for sub in _subs(lyr):
             t = sub['type']
-            if kind == 'lateral' and t in ('disk', 'sphere', 'hemisphere', 'hcylinder'):
+            if kind == 'lateral' and t in ('disk', 'sphere', 'hemisphere', 'hcylinder', 'opal'):
                 sub['radius_nm'] = max(_MIN_NM, float(sub['radius_nm']) + d / 2.0)
                 n += 1
             elif kind == 'height' and t in ('film', 'disk'):
@@ -55,7 +55,7 @@ def overlaps_2d(array_layers, a1, a2):
     nn = nearest_neighbor_dist_nm(a1, a2)
     for lyr in array_layers:
         for sub in _subs(lyr):
-            if sub['type'] in ('disk', 'sphere', 'hemisphere') and 2 * float(sub['radius_nm']) > nn + 1e-6:
+            if sub['type'] in ('disk', 'sphere', 'hemisphere', 'opal') and 2 * float(sub['radius_nm']) > nn + 1e-6:
                 return True
             if sub['type'] == 'hcylinder' and hcylinder_overlaps(sub, a1, a2):
                 return True

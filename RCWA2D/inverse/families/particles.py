@@ -97,7 +97,7 @@ class Particles:
             raise ValueError(f'周期の範囲がありません（下限 {lo:g} nm、上限 {hi:.0f} nm）。')
         self.label = f'{material} の' + ('円柱' if shape == 'disk' else '球')
         self.variables = [Var('P', '周期', lo, hi, step), Var('D', '直径', float(diameter[0]), min(float(diameter[1]), hi - gap_min), step)]
-        # check_level: 寸法の好みがあるとき、最後に残った候補の収束を確かめる次数（3 段目より細かく）。
+        # check_level: 最後に残った候補の収束を確かめる次数（3 段目より細かく）。結果の値はこの次数の値になる。
         # すき間が狭いと、NumBasis 201 でも値が定まらないことがある（青・周期 160・直径 133 nm で 49→441 の間ずっと増えた）
         if shape == 'disk':
             self.variables.append(Var('H', '高さ', float(height[0]), float(height[1]), step))
