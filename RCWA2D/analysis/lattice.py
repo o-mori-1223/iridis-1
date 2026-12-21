@@ -81,3 +81,30 @@ def first_anomaly(a1_nm, a2_nm, n_inc, n_side, theta_deg=0.0, phi_deg=0.0, wl_ma
     """一番長い回折の境目の波長 [nm]（これより長い波長では、その側に回折光が出ない）。"""
     ra = rayleigh_anomalies(a1_nm, a2_nm, n_inc, n_side, theta_deg, phi_deg, (1.0, wl_max), max_order=2)
     return ra[0]['wl'] if ra else None
+
+
+# ---------------------------------------------------------------- オパール（面心立方）の Bragg 反射
+def opal_filling(radius_nm, a_nm):
+    """面心立方に並べた球の体積の割合（直径 = a の最密で π/(3√2) ≈ 0.74）。"""
+    return float(np.pi / (3.0 * np.sqrt(2.0)) * (2.0 * radius_nm / a_nm) ** 3)
+
+
+def bragg_opal(a_nm, radius_nm, n_sphere, n_gap, n_inc=1.0, theta_deg=0.0, n_iter=30):
+    """面心立方の (111) 面の 1 次の Bragg 反射の波長（Bragg–Snell の式）[nm]:
+        λ = 2·d₁₁₁·√(n_eff² − n_inc²·sin²θ)、d₁₁₁ = a√(2/3)、n_eff² = f·n_球² + (1 − f)·n_すき間²
+    θ は入射側の媒質（屈折率 n_inc）での入射角。n_sphere・n_gap は数か、波長 [nm] → 複素屈折率の関数
+    （分散があれば λ について反復して解く。実部だけ使う）。全反射などで解が無ければ None。"""
+    f = opal_filling(radius_nm, a_nm)
+    d = a_nm * np.sqrt(2.0 / 3.0)
+    val = lambda v, wl: float(np.real(complex(v(wl)))) if callable(v) else float(np.real(complex(v)))
+    s2 = (float(np.real(complex(n_inc))) * np.sin(np.radians(theta_deg))) ** 2
+    wl = 2.0 * d * 1.5
+    for _ in range(n_iter):
+        neff2 = f * val(n_sphere, wl) ** 2 + (1.0 - f) * val(n_gap, wl) ** 2
+        if neff2 <= s2:
+            return None
+        new = 2.0 * d * np.sqrt(neff2 - s2)
+        if abs(new - wl) < 1e-6:
+            break
+        wl = new
+    return float(wl)

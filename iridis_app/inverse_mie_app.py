@@ -60,7 +60,7 @@ def _medium_settings(nk_namelist):
     c1, c2, c3 = st.columns([2, 2, 2])
     with c1:
         src = st.segmented_control('媒質の材料', list(_MED_SRC), format_func=_MED_SRC.get, required=True,
-                                   key='inv_mie_med_src')
+                                   key='inv_mie_med_src') or 'none'   # 値が無いと None が返ることがある
     if src == 'none':
         return None
     with c2:
@@ -80,7 +80,7 @@ def _medium_settings(nk_namelist):
                                 help='吸収。0 なら透明。波長によって変わる値は、サイドバーの「材料を追加」で nk ファイルにしてから選ぶ。')
     with c3:
         mode = st.segmented_control('媒質の高さ', list(_MED_HEIGHT), format_func=_MED_HEIGHT.get, required=True,
-                                    key='inv_mie_med_hm')
+                                    key='inv_mie_med_hm') or 'top'   # 値が無いと None が返ることがある
         value = 1.0
         if mode == 'ratio':
             value = st.number_input('粒子の高さに対する割合', 0.05, 5.0, step=0.05, key='inv_mie_med_ratio',
@@ -90,6 +90,25 @@ def _medium_settings(nk_namelist):
                                     help='基板の面から媒質の上面まで。粒子の高さは候補ごとに変わるので、粒子より低い候補は'
                                          '一部だけ、高い候補は上まで覆われる。')
     return Medium(src, mat, ss.get('inv_mie_med_n', 1.45), ss.get('inv_mie_med_k', 0.0), mode, value)
+
+
+def _seed_settings(shape):
+    """「この寸法も候補に入れる」の入力欄 → [{変数の key: 値}]（入れなければ空）。"""
+    on = st.checkbox('この寸法も候補に入れる', key='inv_mie_seed_on',
+                     help='手で見つけた寸法などを候補に入れ、どの段階でも捨てずに最後まで（収束の確認も）計算して結果に出す。'
+                          '探索の途中の粗い計算では、すき間の狭い構造の色が正しく出ず、良い構造が捨てられることがある。')
+    if not on:
+        return ()
+    cols = st.columns(3)
+    with cols[0]:
+        p = st.number_input('周期 [nm]', 10.0, 2000.0, step=1.0, key='inv_mie_seed_p')
+    with cols[1]:
+        d = st.number_input('直径 [nm]', 5.0, 2000.0, step=1.0, key='inv_mie_seed_d')
+    seed = {'P': float(p), 'D': float(d)}
+    if shape == 'disk':
+        with cols[2]:
+            seed['H'] = float(st.number_input('高さ [nm]', 5.0, 2000.0, step=1.0, key='inv_mie_seed_h'))
+    return (seed,)
 
 
 def _is_metal(fn):
@@ -130,6 +149,7 @@ def _settings(nk_namelist, target, n_env, nk_subst_fn):
                                  help='目の感度が低い 380〜430 nm の回折を許すと、周期を少し長くできる。')
     medium = _medium_settings(nk_namelist)
     pref = _preference_settings(shape)
+    seeds = _seed_settings(shape)
     pol, effort, tol = ia.render_common_settings()
     if not mats:
         return mats, None, None, '粒子の材料を 1 つ以上選んでください。'
@@ -154,7 +174,13 @@ def _settings(nk_namelist, target, n_env, nk_subst_fn):
     else:
         st.caption(f'回折が出ない周期の上限: {fams[0].p_limit:.0f} nm（{"・".join(f"{a:g}°" for a in target.angles)}、'
                    f'{_LATTICE[lattice]}）。{rng}')
-    s = runner.Settings(pol=pol, effort=effort, tol=tol, preference=pref)
+    if seeds:
+        x = runner.seed_points(fams[0], seeds)[0]
+        got = dict(zip([v.key for v in fams[0].variables], x))
+        if any(abs(got[k] - v) > 1e-6 for k, v in seeds[0].items()):
+            st.warning('入れた寸法が探す範囲（周期・直径・すき間の最小・刻み）から外れているので、'
+                       + '・'.join(f'{v.label} {got[v.key]:g}' for v in fams[0].variables) + ' nm に直して計算します。')
+    s = runner.Settings(pol=pol, effort=effort, tol=tol, preference=pref, seeds=tuple(seeds))
     ia.time_caption(fams, target, s)
     return mats, fams, s, None
 

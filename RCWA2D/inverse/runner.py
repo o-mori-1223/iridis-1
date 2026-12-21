@@ -20,7 +20,13 @@ S4 は次数（NumBasis）を増やすほど正確だが急に重くなる。そ
   describe(x)         寸法 → {'summary', 'dims', 'apply'}（画面の表示と、編集画面へ渡す構造）
   post(ctx, x, level, solve)  （任意）確かめた候補への追加の情報
   features(x)         （任意）寸法 → {'gap', 'pitch', 'height', 'fill', …}（寸法の好み Preference に使う）
-  check_level         （任意）寸法の好みがあるとき、最後に残った候補の収束を確かめる次数
+  check_level         （任意）最後に残った候補の収束を確かめる次数（3 段目より細かく）
+
+収束の確認（check_level を持つ構造）: 3 段目で確かめた候補のうち良い順に数個（と、使う人が入れた寸法）を check_level
+  でも計算し、結果の値はその細かい値にする（3 段目の値は loss_coarse に残す）。差が CONVERGE_TOL を超えれば「収束して
+  いない」として後ろに回す。Si の球のように次数の収束が遅い構造では、3 段目の値どうしの順位が細かい計算で逆転する
+  ことがある（周期 224 の候補が 121 で 6.25 → 441 で 9.7、周期 145 の寸法が 7.3 → 5.3）。
+使う人の寸法（Settings.seeds）: 1 段目から候補に入れ、どの段階でも捨てずに最後まで計算して結果に出す。
 
 寸法の好み（Settings.preference）: 「ずれが ε 以内の候補の中で、すき間を小さく」などを指定する。
   順位は「ε 以内か」→「好みの値」→「ずれ」の順（ε を超える候補はずれの小さい順で、ε 以内の後ろ）。
@@ -96,6 +102,7 @@ class Settings:
     tol: float = 0.0         # 2 段目のずれがこれ以下になったら、寸法を直すのをやめる（0 なら打ち切らない）
     seed: int = 0
     preference: Preference = None   # 寸法の好み（None なら今までどおり、ずれだけで並べる）
+    seeds: tuple = ()        # 使う人の寸法 [{変数の key: 値}, …]。最後まで捨てずに計算して結果に出す
 
 
 def active_preference(family, settings):
@@ -420,11 +427,14 @@ def plan_cost(family, target, settings):
 
     last = (e['verify'] + e['correct']) * one(L3) + 2 * e['correct'] * polish * one(L2)
     lean = 0.0
+    n_seed = len(settings.seeds)
+    last += n_seed * one(L3) + ((_check_count(e) + n_seed) * one(family.check_level) if _check_level(family) else 0.0)
     if active_preference(family, settings) is not None:
         lean = e['lean'] * (_lean_size(family) + polish) * one(L2)
-        last += FRONT_VERIFY * one(L3) + (_check_count(e) * one(family.check_level) if _check_level(family) else 0.0)
+        last += FRONT_VERIFY * one(L3)
     total = ((e['n0'] + e['r1'][0] * e['r1'][1]) * one(L1)
              + (e['top2'] + e['r2'][0] * e['r2'][1] + e['polish'] * polish) * one(L2) + lean + last)
+    total += n_seed * (one(L1) + one(L2))
     return total, last, e
 
 
@@ -439,7 +449,7 @@ def _check_level(family):
 
 
 def _check_count(e):
-    """収束を確かめる候補の数（最後に残った ε 以内の候補のうち、良い順にこれだけ）。"""
+    """収束を確かめる候補の数（最後に残った候補（好みがあれば ε 以内）のうち、良い順にこれだけ。使う人の寸法は別に足す）。"""
     return min(3, e['verify'] + e['correct'] + FRONT_VERIFY)
 
 
@@ -454,7 +464,8 @@ def plan_wall(family, target, settings):
     polish = _polish_size(len(family.variables))
     conc, one = {}, {}
     pref = active_preference(family, settings)
-    L4 = _check_level(family) if pref is not None else None
+    L4 = _check_level(family)
+    n_seed = len(settings.seeds)
     for lv in (L1, L2, L3) + ((L4,) if L4 is not None else ()):
         n_lay = len(family.geometry(mid, lv)['layers'])
         n_wl = len(targets.wavelengths(target, lv.cie_stride, lv.n_wl_max))
@@ -468,11 +479,14 @@ def plan_wall(family, target, settings):
     n_ver = e['verify'] + e['correct']
     wall = (batch(L1, e['n0']) + batch(L1, e['r1'][1], e['r1'][0])
             + batch(L2, e['top2']) + batch(L2, e['r2'][1], e['r2'][0]) + batch(L2, polish, e['polish'])
-            + batch(L2, polish, 2 * e['correct']) + batch(L3, 1, n_ver))
-    if pref is not None:              # 寄せる段階・兼ね合いの曲線の点を確かめる・収束を確かめる
+            + batch(L2, polish, 2 * e['correct']) + batch(L3, 1, n_ver + n_seed))
+    if n_seed:
+        wall += batch(L1, n_seed) + batch(L2, n_seed)
+    if L4 is not None:                # 収束を確かめる
+        wall += batch(L4, 1, _check_count(e) + n_seed)
+    n_ver += n_seed
+    if pref is not None:              # 寄せる段階・兼ね合いの曲線の点を確かめる
         wall += batch(L2, _lean_size(family), e['lean']) + batch(L2, polish, e['lean']) + batch(L3, 1, FRONT_VERIFY)
-        if L4 is not None:
-            wall += batch(L4, 1, _check_count(e))
         n_ver += FRONT_VERIFY
     if hasattr(family, 'post'):       # 周期を動かして確かめる（中くらいの次数・0° だけ・3 つ）＋ 回折光（全部の角度・1 つ）
         wall += batch(L2, 3, n_ver) / max(1, len(target.angles)) + batch(L2, 1, n_ver)
@@ -528,14 +542,18 @@ def search(families, target, nk_fns, n_env, nk_sub_fn, settings=None, progress_c
         # 1. 広く探す
         u = qmc.Sobol(len(fam.variables), seed=s.seed + i).random_base2(int(np.ceil(np.log2(e['n0']))))[:e['n0']]
         X = np.array([v.lo for v in fam.variables]) + u * np.array([v.hi - v.lo for v in fam.variables])
+        seeds = seed_points(fam, s.seeds)
         ctx.evaluate(fam.project(X), L1)
+        if len(seeds):
+            ctx.evaluate(seeds, L1)
         on_best(L1)
         _around(ctx, L1, *e['r1'], 0.15, rng, on_best)
         # 2. 寸法を直す
         state['stage'] = 1
         if not ctx.stopped():
-            top = _spread(ctx.ranked(L1), e['top2'], fam.variables)
-            ctx.evaluate(np.array([t[0] for t in top]), L2)
+            top = [t[0] for t in _spread(ctx.ranked(L1), e['top2'], fam.variables)]
+            top += [x for x in seeds if not any(np.array_equal(x, t) for t in top)]
+            ctx.evaluate(np.array(top), L2)
             on_best(L2)
             _around(ctx, L2, *e['r2'], 0.06, rng, on_best, tol=s.tol)
             _polish(ctx, L2, e['polish'], on_best, tol=s.tol)
@@ -560,6 +578,11 @@ def search(families, target, nk_fns, n_env, nk_sub_fn, settings=None, progress_c
                     break
                 done += [(x, L3, r) for r in ctx.evaluate(np.array([x]), L3)]
             ctx.offset.clear()
+            for x in seeds:      # 使う人の寸法は、順位によらず細かい計算で確かめる
+                if ctx.stopped():
+                    break
+                if not any(np.array_equal(x, d[0]) for d in done):
+                    done += [(x, L3, r) for r in ctx.evaluate(np.array([x]), L3)]
             on_best(L3)
         front = _front(ctx, L2, L3, done) if ctx.pref is not None and not ctx.stopped() else None
         # 途中で止めたときは、そこまでで一番細かい計算の候補を出す
@@ -568,22 +591,26 @@ def search(families, target, nk_fns, n_env, nk_sub_fn, settings=None, progress_c
                 if ctx.ranked(lv):
                     done = [(r[0], lv, r) for r in _spread(ctx.ranked(lv), e['verify'], fam.variables)]
                     break
-        checks = _converge(ctx, L3, done, e) if ctx.pref is not None and not ctx.stopped() else {}
-        for x, lv, (_, loss, per, R) in done:
-            wl = ctx.wl(lv)
+        checks = _converge(ctx, L3, done, e, seeds) if not ctx.stopped() else {}
+        for x, lv, entry in done:
+            chk = checks.get(tuple(x)) if lv == L3 else None
+            # 収束を確かめた候補は、細かい計算（check_level）の値を結果にする。3 段目の値は loss_coarse に残す
+            (_, loss, per, R), shown = (chk, _check_level(fam)) if chk is not None else (entry, lv)
+            wl = ctx.wl(shown)
             c = {'family': fam.name, 'loss': loss, 'per_angle': [float(v) for v in per], 'angles_deg': list(target.angles),
                  'wl_nm': wl.tolist(), 'R': [r.tolist() for r in R], 'hexes': targets.hexes_of(wl, R), 'x': [float(v) for v in x],
-                 'materials': list(fam.materials), 'norder': lv.norder, 'verified': lv == L3, **fam.describe(x)}
-            coarse = ctx.cache.get((tuple(x), L2)) if lv == L3 else None
+                 'materials': list(fam.materials), 'norder': shown.norder, 'verified': lv == L3, **fam.describe(x)}
+            if any(np.array_equal(x, sd) for sd in seeds):
+                c['seed'] = True
+            coarse = entry if chk is not None else (ctx.cache.get((tuple(x), L2)) if lv == L3 else None)
             if coarse is not None:
-                c.update(loss_coarse=coarse[1], norder_coarse=L2.norder)
+                c.update(loss_coarse=coarse[1], norder_coarse=(lv if chk is not None else L2).norder)
+            if chk is not None:
+                c['converged'] = bool(abs(loss - entry[1]) <= CONVERGE_TOL)
             if lv == L3 and not ctx.stopped() and hasattr(fam, 'post'):
                 ctx.tick = None
                 c.update(fam.post(ctx, x, L2) or {})
             if ctx.pref is not None:
-                chk = checks.get(tuple(x))
-                if chk is not None:
-                    c.update(loss_check=chk[0], norder_check=chk[1], converged=abs(chk[0] - loss) <= CONVERGE_TOL)
                 c['pref'] = {'feature': ctx.pref.feature, 'value': float(fam.features(x)[ctx.pref.feature]),
                              'within': bool(loss <= ctx.pref.eps and c.get('converged', True))}
                 if front is not None:
@@ -594,10 +621,11 @@ def search(families, target, nk_fns, n_env, nk_sub_fn, settings=None, progress_c
 
 
 def _final_key(c, pref):
-    """結果の並び。好みが無ければずれの小さい順。あれば許容内（ε 以内・収束している）を先に、その中は好みの値の順。"""
+    """結果の並び。好みが無ければ、収束していない候補を後ろに回して、ずれの小さい順。
+    あれば許容内（ε 以内・収束している）を先に、その中は好みの値の順。"""
     p = c.get('pref')
     if pref is None or p is None:
-        return (0, c['loss'], 0.0)
+        return (0 if c.get('converged', True) else 1, c['loss'], 0.0)
     v = p['value'] if pref.direction == 'min' else -p['value']
     return (0, v, c['loss']) if p['within'] else (1, c['loss'], v)
 
@@ -631,16 +659,29 @@ def _front(ctx, L2, L3, done):
             'norder_fine': L3.norder, 'cloud': cloud, 'points': pts}
 
 
-def _converge(ctx, L3, done, e):
-    """最後に残った ε 以内の候補（良い順に _check_count 個）を check_level でも計算する → {寸法: (ずれ, 次数)}。"""
+def _converge(ctx, L3, done, e, seeds=()):
+    """最後に残った候補（好みがあれば ε 以内。良い順に _check_count 個）と使う人の寸法を check_level でも計算する
+    → {寸法: (x, ずれ, 角度ごとのずれ, R)}（check_level の値）。"""
     L4 = _check_level(ctx.family)
     if L4 is None:
         return {}
-    fine = sorted((d for d in done if d[1] == L3 and d[2][1] <= ctx.pref.eps), key=lambda d: ctx.score(d[2]))
+    fine = sorted((d for d in done if d[1] == L3 and (ctx.pref is None or d[2][1] <= ctx.pref.eps)),
+                  key=lambda d: ctx.score(d[2]))
+    xs = [d[0] for d in fine[:_check_count(e)]]
+    xs += [d[0] for d in done if d[1] == L3 and any(np.array_equal(d[0], sd) for sd in seeds)
+           and not any(np.array_equal(d[0], x) for x in xs)]
     out = {}
-    for x, _, _ in fine[:_check_count(e)]:
+    for x in xs:
         if ctx.stopped():
             break
         for r in ctx.evaluate(np.array([x]), L4):
-            out[tuple(x)] = (float(r[1]), L4.norder)
+            out[tuple(x)] = r
     return out
+
+
+def seed_points(family, seeds):
+    """使う人の寸法 [{key: 値}] → [候補, 変数]（project 済み・重複なし）。足りない変数は範囲の真ん中。"""
+    if not seeds:
+        return np.empty((0, len(family.variables)))
+    X = np.array([[float(sd.get(v.key, 0.5 * (v.lo + v.hi))) for v in family.variables] for sd in seeds])
+    return np.unique(family.project(X), axis=0)

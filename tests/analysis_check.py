@@ -8,7 +8,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from RCWA2D.analysis import lattice, mie, multipole  # noqa: E402
+from RCWA2D.analysis import fields as fields_mod, lattice, mie, multipole  # noqa: E402
 
 
 def check(name, cond, detail=''):
@@ -116,6 +116,74 @@ def test_multipole_matches_mie_units():
     ref = mie.multipole_cross_sections(3.9 + 0.02j, d, [wl], n_env)
     check('単位: ED の散乱断面積が Mie と一致', abs(C['ED'] / ref['ED'][0] - 1) < 1e-9, f"{C['ED']:.4g} nm²")
     check('単位: MD の散乱断面積が Mie と一致', abs(C['MD'] / ref['MD'][0] - 1) < 1e-9, f"{C['MD']:.4g} nm²")
+
+
+
+def test_bragg_opal():
+    """Bragg–Snell の式: シリカ（n = 1.45）の最密のオパール（直径 250 nm）は垂直で約 550 nm、斜めで短く、
+    分散のある材料では λ と n(λ) がそろう。"""
+    f = lattice.opal_filling(125.0, 250.0)
+    check('オパール: 最密の体積の割合 π/(3√2)', abs(f - np.pi / (3 * np.sqrt(2))) < 1e-12, f'{f:.4f}')
+    want = 2 * 250 * np.sqrt(2 / 3) * np.sqrt(f * 1.45 ** 2 + (1 - f))
+    b0 = lattice.bragg_opal(250.0, 125.0, 1.45, 1.0)
+    check('オパール: 垂直の Bragg の波長', abs(b0 - want) < 1e-9 and abs(b0 - 550) < 2, f'{b0:.1f} nm')
+    b45 = lattice.bragg_opal(250.0, 125.0, 1.45, 1.0, 1.0, 45.0)
+    check('オパール: 45° で短波長へ', abs(b45 - 2 * 250 * np.sqrt(2 / 3) * np.sqrt(want ** 2 / (2 * 250 * np.sqrt(2 / 3)) ** 2 - 0.5)) < 1e-9,
+          f'{b45:.1f} nm')
+    nf = lambda w: 1.45 + 1e-4 * (600 - w)
+    bd = lattice.bragg_opal(250.0, 125.0, nf, 1.0)
+    check('オパール: 分散のある材料で自己無撞着',
+          abs(bd - 2 * 250 * np.sqrt(2 / 3) * np.sqrt(f * nf(bd) ** 2 + (1 - f))) < 1e-6, f'{bd:.2f} nm')
+
+
+def test_opal_layers():
+    """オパールの層: 球の数・中心・高さがそろい、同じ層の円（周期像を含む）が重ならない。"""
+    from RCWA2D.rcwa_s4_array2d_backend import opal_disk_layers
+    a = 250.0
+    a1, a2 = np.array([a, 0.0]), np.array([a / 2, a * np.sqrt(3) / 2])
+    layers = opal_disk_layers(a / 2, a1, a2, 4, 'S', dz_max_nm=5.0)
+    total = sum(L['thickness_nm'] for L in layers)
+    check('オパール: 全体の高さ = 直径 + 3·a√(2/3)', abs(total - (a + 3 * a * np.sqrt(2 / 3))) < 1e-9, f'{total:.1f} nm')
+    parts = fields_mod.particles_info(layers, 'S')
+    check('オパール: 球を 4 個に分けられる', len(parts) == 4, str(len(parts)))
+    zc = [p['center_nm'][2] for p in parts]
+    check('オパール: 球の中心の高さの間隔 = a√(2/3)', np.allclose(np.diff(zc), a * np.sqrt(2 / 3), atol=0.5),
+          str(np.round(np.diff(zc), 2)))
+    imgs = [i * a1 + j * a2 for i in (-1, 0, 1) for j in (-1, 0, 1)]
+    worst = np.inf
+    for L in layers:
+        ds = L['disks']
+        for i, d in enumerate(ds):
+            for e in ds[i:]:
+                for g in imgs:
+                    if e is d and not g.any():
+                        continue
+                    dist = np.hypot(d['cx_nm'] - e['cx_nm'] - g[0], d['cy_nm'] - e['cy_nm'] - g[1])
+                    worst = min(worst, dist - d['radius_nm'] - e['radius_nm'])
+    check('オパール: 同じ層の円が重ならない（周期像を含む）', worst > 0, f'一番近いすき間 {worst:.3f} nm')
+    try:
+        opal_disk_layers(a / 2, a1, np.array([0.0, a]), 3, 'S')
+        ok = False
+    except ValueError:
+        ok = True
+    check('オパール: 六方格子でなければ作らない', ok)
+    from RCWA2D.rcwa_s4_array2d_backend import opal_sequence, opal_sphere_centers
+    check('積み方: AB は ABAB…、ABC は ABCABC…（下から）',
+          opal_sequence('AB', 5) == list('ABABA') and opal_sequence('abc', 4) == list('ABCA'))
+    bad = []
+    for s in ('AAB', 'ABA', 'ABX'):     # 続く 2 層が同じ（くり返しの継ぎ目を含む）・使えない文字
+        try:
+            opal_sequence(s, 6)
+            bad.append(s)
+        except ValueError:
+            pass
+    check('積み方: 重なる並び・使えない文字は断る', not bad, str(bad))
+    hc = opal_sphere_centers(a / 2, a1, a2, 4, 'AB')
+    check('積み方: ABAB は 1 層おきに同じ位置', np.allclose(hc[0][:2], hc[2][:2]) and np.allclose(hc[1][:2], hc[3][:2])
+          and not np.allclose(hc[0][:2], hc[1][:2]))
+    lay = opal_disk_layers(a / 2, a1, a2, 4, 'S', dz_max_nm=5.0, stacking='AB')
+    parts = fields_mod.particles_info(lay, 'S')
+    check('積み方: ABAB でも球を 4 個に分けられる', len(parts) == 4, str(len(parts)))
 
 
 if __name__ == '__main__':

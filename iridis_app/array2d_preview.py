@@ -297,6 +297,17 @@ def structure_preview_fig(array_layers, a1, a2, subst_label, lattice_shape,
                 edges.rect(fx0, fx1, fy0, fy1, z_cur + mh)
             hover = f"{mat_label(lyr['material'])}<br>r={r_:.0f}nm"
             ox, oy = lyr.get('cx_nm', 0.0), lyr.get('cy_nm', 0.0)
+            if lyr['type'] == 'opal':   # 層ごとに積み方（A・B・C）の位置にずらした球（上から）
+                from RCWA2D.rcwa_s4_array2d_backend import opal_sphere_centers
+                for k, (sx, sy, depth) in enumerate(opal_sphere_centers(r_, a1, a2, lyr['n_layers'],
+                                                                        lyr.get('stacking', 'ABC'))):
+                    for pt in lattice_pts:
+                        traces.append(sphere_mesh3d(pt[0] + sx, pt[1] + sy, z_cur + th - depth, r_, color=clr,
+                                                    opacity=0.95, n_theta=10, n_phi=14,
+                                                    hovertext=f"{hover}<br>上から {k + 1} 層目"))
+                edges.rect(fx0, fx1, fy0, fy1, z_cur + th)
+                z_cur += th
+                continue
             for pt in lattice_pts:
                 px_, py_ = pt[0] + ox, pt[1] + oy
                 if lyr['type'] == 'sphere':

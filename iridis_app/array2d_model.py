@@ -10,6 +10,11 @@ UI側の層仕様（top-first のリスト）:
                'infinite'(bool: 軸方向の周期いっぱい＝無限に長い棒), 'n_slices', 'cx_nm', 'cy_nm'}
                横に倒したシリンダー（高さ = 直径）
   pair   : {'type':'pair', 'a': <film|disk>, 'b': <film|disk>, 'n_pairs'}
+  opal   : {'type':'opal', 'material', 'bg_material', 'radius_nm', 'n_layers', 'dz_nm', 'a_nm', 'stacking'}
+           球を最密に n_layers 層積んだフォトニック結晶。stacking は積み方（'AB' = 六方最密 hcp、'ABC' = 面心立方 fcc、
+           または 'ABACBC' のような A・B・C の並び。下から。無ければ 'ABC'）。六方格子でだけ使え、層の間隔は a√(2/3)。
+           a_nm は高さの表示用に控えた格子定数（S4 に渡す層は、build_layers に渡した格子から作る）。
+           dz_nm は S4 に渡す薄い層の厚さの上限（上下の球がかみ合うので、球ごとではなく全体を同じ厚さで切る）。
 
 粒子の層（disk / sphere / hemisphere / hcylinder）は、周りを埋める媒質 'medium' を持てる:
   {'source': 'none'|'nk'|'custom', 'material'（source='nk'。SUBST_MATERIAL も可）, 'n', 'k'（source='custom'）,
@@ -25,7 +30,7 @@ import numpy as np
 from RCWA2D import curved_multilayer
 from RCWA2D.material_spec import custom_material_name, resolve_nk_fn
 from RCWA2D.rcwa_s4_array2d_backend import (fill_medium, hcylinder_rect_layers, hemisphere_disk_layers,
-                                            sphere_disk_layers)
+                                            opal_disk_layers, opal_layer_spacing_nm, sphere_disk_layers)
 from RCWA2D.structure_builder import ENV_MATERIAL, SUBST_MATERIAL, regions_to_layers_2d
 
 PREVIEW_PALETTE = ['#c0392b', '#2980b9', '#27ae60', '#f39c12', '#8e44ad',
@@ -53,7 +58,7 @@ def expand_layer_spec(lyr):
     return [lyr[k] for _ in range(int(lyr['n_pairs'])) for k in ('a', 'b')]
 
 
-PARTICLE_TYPES = ('disk', 'sphere', 'hemisphere', 'hcylinder')
+PARTICLE_TYPES = ('disk', 'sphere', 'hemisphere', 'hcylinder', 'opal')
 
 
 def hcylinder_length_nm(sub, a1, a2):
@@ -92,6 +97,9 @@ def particle_height_nm(sub):
     """粒子そのもの（媒質の膜を除く）の高さ。平坦膜は厚さ。"""
     if sub['type'] in ('sphere', 'hcylinder'):
         return 2.0 * sub['radius_nm']
+    if sub['type'] == 'opal':
+        a = float(sub.get('a_nm') or 2.0 * sub['radius_nm'])
+        return 2.0 * sub['radius_nm'] + (int(sub['n_layers']) - 1) * opal_layer_spacing_nm(a)
     if sub['type'] == 'hemisphere':
         return sub['radius_nm']
     return sub.get('thickness_nm', 0.0)
@@ -160,7 +168,14 @@ def _append_backend_layers(sub, layers, nk_fn_map, lattice=None):
         _register_nk(sub['material'], nk_fn_map)
         return
     cx, cy = float(sub.get('cx_nm', 0.0)), float(sub.get('cy_nm', 0.0))
-    if sub['type'] == 'disk':
+    if sub['type'] == 'opal':
+        if lattice is None:
+            raise ValueError("フォトニック結晶には格子ベクトルが必要です")
+        sub = dict(sub, a_nm=float(np.linalg.norm(lattice[0])))   # 媒質の高さ（粒子の上端まで）を今の格子で
+        part = opal_disk_layers(float(sub['radius_nm']), lattice[0], lattice[1], int(sub['n_layers']), sub['material'],
+                                float(sub.get('dz_nm', 10.0)), bg_material=ENV_MATERIAL,
+                                stacking=sub.get('stacking', 'ABC'))
+    elif sub['type'] == 'disk':
         part = [{
             'thickness_nm': float(sub['thickness_nm']), 'bg_material': ENV_MATERIAL,
             'disks': [{'material': sub['material'], 'cx_nm': cx, 'cy_nm': cy,
@@ -243,6 +258,8 @@ def refined_inputs(array_layers, lens=None):
     """階段近似を2倍細かくした (array_layers, lens) を返す（球・半球・横倒しシリンダーの
     n_slices ×2、レンズ状の凹凸の Δz ÷2）。細かくできるものがなければ None。"""
     def refine(sub):
+        if sub['type'] == 'opal':
+            return dict(sub, dz_nm=float(sub.get('dz_nm', 10.0)) / 2.0)
         return dict(sub, n_slices=int(sub['n_slices']) * 2) if sub['type'] in _SLICED_TYPES else sub
 
     changed = False
@@ -285,6 +302,8 @@ def _sub_label(s):
         lbl = f"{mat}円盤r{s['radius_nm']:.0f}/h{s['thickness_nm']:.0f}"
     elif s['type'] == 'hemisphere':
         lbl = f"{mat}半球r{s['radius_nm']:.0f}"
+    elif s['type'] == 'opal':
+        lbl = f"{mat}フォトニック結晶（{s.get('stacking', 'ABC')}積み）直径{2 * s['radius_nm']:.0f}×{int(s['n_layers'])}層"
     elif s['type'] == 'hcylinder':
         length = '∞' if s.get('infinite') else f"{s['length_nm']:.0f}"
         lbl = f"{mat}横倒しシリンダー{s['axis']}軸r{s['radius_nm']:.0f}/L{length}"

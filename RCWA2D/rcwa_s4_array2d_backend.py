@@ -528,6 +528,76 @@ def fill_medium(layers, medium, height_nm, tol_nm=1e-6):
     return out[::-1]
 
 
+OPAL_SHRINK = 1e-3   # 接する球の断面が浮動小数点の誤差で重ならないよう、半径をこの割合だけ小さくする
+
+
+def opal_layer_spacing_nm(a_nm):
+    """面心立方の (111) 面の間隔 = 六方格子の格子定数 a × √(2/3)（直径 = a なら上下の球が接する最密）。"""
+    return float(a_nm) * np.sqrt(2.0 / 3.0)
+
+
+OPAL_STACKINGS = {'AB': 'ABAB（六方最密 hcp）', 'ABC': 'ABCABC（面心立方 fcc）'}
+
+
+def opal_sequence(stacking, n_layers):
+    """積み方 → 各層の位置 'A'/'B'/'C' のリスト（下＝基板側から）。stacking は 'AB'（hcp）・'ABC'（fcc）か、
+    A・B・C の並び（'ABACBC' など。層の数が多ければくり返す）。上下に続く 2 層が同じ位置だと球が重なるので ValueError。"""
+    seq = str(stacking or 'ABC').strip().upper().replace(' ', '')
+    if not seq or set(seq) - set('ABC'):
+        raise ValueError(f'積み方「{stacking}」には A・B・C だけを使ってください。')
+    out = [seq[i % len(seq)] for i in range(int(n_layers))]
+    bad = [i for i in range(1, len(out)) if out[i] == out[i - 1]]
+    if bad:
+        raise ValueError(f'積み方「{seq}」は、下から {bad[0]} 層目と {bad[0] + 1} 層目が同じ位置（{out[bad[0]]}）で、'
+                         '球が重なります（くり返すときの最後と最初も含む）。続く層は違う文字にしてください。')
+    return out
+
+
+def opal_sphere_centers(radius_nm, a1_nm, a2_nm, n_layers, stacking='ABC'):
+    """球を最密に積んだ構造の球の中心 → [(cx, cy, z_top 基準の深さ)]（上から）。積み方の位置 A・B・C は
+    0・1・2 ×(a1 + a2)/3 のずれ（単位胞の中で原点に一番近い同じ点に直す）。一番下の球は基板に 1 点で接する。"""
+    a1, a2 = np.asarray(a1_nm, float), np.asarray(a2_nm, float)
+    d = opal_layer_spacing_nm(np.linalg.norm(a1))
+    seq = opal_sequence(stacking, n_layers)
+    out = []
+    for k in range(int(n_layers)):
+        o = 'ABC'.index(seq[int(n_layers) - 1 - k]) * (a1 + a2) / 3.0
+        o = min((o - i * a1 - j * a2 for i in (0, 1) for j in (0, 1)), key=lambda v: float(v @ v))
+        out.append((float(o[0]), float(o[1]), float(radius_nm) + k * d))
+    return out
+
+
+def opal_disk_layers(radius_nm, a1_nm, a2_nm, n_layers, material, dz_max_nm=10.0, bg_material=ENV_MATERIAL,
+                     stacking='ABC'):
+    """球を最密に（六方の面を stacking の順に。'ABC' = 面心立方、'AB' = 六方最密）積んだ構造を、厚さ dz_max_nm 以下の薄い層に切った layers
+    （top-first）。格子は六方格子（|a1| = |a2|、なす角 60°）で、層の間隔は a√(2/3)。上下の層の球はかみ合うので、
+    1 つの薄い層に、高さの重なる球の断面（中点則の円）がすべて入る。直径 ≤ a（= a で接する最密）。"""
+    a1, a2 = np.asarray(a1_nm, float), np.asarray(a2_nm, float)
+    a = float(np.linalg.norm(a1))
+    cosg = float(a1 @ a2) / (a * float(np.linalg.norm(a2)))
+    if abs(np.linalg.norm(a2) - a) > 1e-6 * a or abs(cosg - 0.5) > 1e-6:
+        raise ValueError('オパールは六方格子（サイドバーの「格子形状」）でだけ作れます。')
+    R = float(radius_nm)
+    if 2 * R > a * (1 + 1e-9):
+        raise ValueError(f'オパールの球の直径 {2 * R:.0f} nm が格子定数 {a:.0f} nm より大きく、隣の球と重なります。')
+    centers = opal_sphere_centers(R, a1, a2, n_layers, stacking)
+    total = 2 * R + (int(n_layers) - 1) * opal_layer_spacing_nm(a)
+    n = max(1, int(np.ceil(total / float(dz_max_nm) - 1e-9)))
+    h = total / n
+    layers = []
+    for i in range(n):
+        zm = (i + 0.5) * h
+        disks = []
+        for cx, cy, zc in centers:
+            dz = zm - zc
+            if abs(dz) < R:
+                r = float(np.sqrt(R * R - dz * dz)) * (1.0 - OPAL_SHRINK)
+                if r > 1e-3 * R:
+                    disks.append({'material': material, 'cx_nm': cx, 'cy_nm': cy, 'radius_nm': r})
+        layers.append({'thickness_nm': h, 'bg_material': bg_material, 'disks': disks})
+    return layers
+
+
 def sphere_disk_layers(radius_nm, material, n_slices, bg_material=ENV_MATERIAL):
     """球（基板表面z=0に1点で接し、中心がz=radius_nmにある配置）を、
     z方向にn_slices枚の薄い円盤（各層内は断面が変化しないstaircase近似）で

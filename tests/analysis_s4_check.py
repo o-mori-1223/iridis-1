@@ -88,6 +88,37 @@ def main():
     check('断面: 形がそろっている', m['E1'].shape == (len(z_list), len(m['s1']), 3) and m['Exy'].shape[:2] == m['xy'].shape[:2])
     check('断面: 粒子の中（中心）の |E| が一番上より大きい（共鳴で場が集まる）',
           E1[len(z_list) // 2].max() > E1[0].mean(), f'中心 {E1[len(z_list) // 2].max():.2f}・上 {E1[0].mean():.2f}')
+
+    # 5. オパール（シリカ n = 1.45、直径 250 nm、最密、空気、ガラス基板）: Bragg 反射・層の数・吸収の内訳
+    from RCWA2D.analysis import lattice
+    from RCWA2D.rcwa_s4_array2d_backend import opal_disk_layers
+    a = 250.0
+    a1, a2 = np.array([a, 0.0]), np.array([a / 2, a * np.sqrt(3) / 2])
+    sil = {'SIL': lambda w: 1.45 + 0j}
+    b = lattice.bragg_opal(a, a / 2, 1.45, 1.0)
+    wls = np.arange(480.0, 621.0, 10.0)
+
+    def opal_spec(n_layers, stacking='ABC'):
+        return {'a1_um': tuple(a1 / 1000), 'a2_um': tuple(a2 / 1000), 'norder': 49,
+                'layers': opal_disk_layers(a / 2, a1, a2, n_layers, 'SIL', stacking=stacking), 'theta_deg': 0.0, 'phi_deg': 0.0,
+                'pols': [0.0], 'material': 'SIL', 'exact': True}
+    t0 = time.time()
+    r6 = fields.solve_spectrum(opal_spec(6), wls, sil, air, lambda w: 1.5 + 0j)
+    print(f'  （オパール 6 層: {len(wls)} 波長 {time.time() - t0:.0f} 秒）')
+    i = int(np.nanargmax(r6['R0']))
+    check('オパール: R0 の山が Bragg の式の波長（±10 nm）', abs(wls[i] - b) <= 10, f'山 {wls[i]:.0f} nm・式 {b:.0f} nm')
+    s = r6['R_total'] + r6['T_total'] + r6['A_particle'] + r6['A_other']
+    check('オパール: 反射＋透過＋吸収 = 1', np.nanmax(np.abs(s - 1)) < 1e-6, f'{np.nanmax(np.abs(s - 1)):.1e}')
+    check('オパール: 球ごとの多重極（6 個）', r6['MD_each'].shape == (len(wls), 6))
+    check('オパール: Bragg の波長では上の球ほど強く光る（下へ届かない）',
+          r6['ED_each'][i, 0] > r6['ED_each'][i, -1], f"上 {r6['ED_each'][i, 0]:.0f}・下 {r6['ED_each'][i, -1]:.0f} nm²")
+    r12 = fields.solve_spectrum(opal_spec(12), wls[i:i + 1], sil, air, lambda w: 1.5 + 0j)
+    check('オパール: 層を増やすと Bragg の波長の反射が強くなる', r12['R0'][0] > r6['R0'][i],
+          f"6 層 {r6['R0'][i]:.3f} → 12 層 {r12['R0'][0]:.3f}")
+    rh = fields.solve_spectrum(opal_spec(6, 'AB'), wls, sil, air, lambda w: 1.5 + 0j)
+    j = int(np.nanargmax(rh['R0']))
+    check('ABAB（hcp）: 垂直の R0 の山も Bragg の式の波長（±10 nm）', abs(wls[j] - b) <= 10,
+          f"山 {wls[j]:.0f} nm（R0 {rh['R0'][j]:.3f}）・ABC {r6['R0'][i]:.3f}")
     print('すべて OK')
 
 

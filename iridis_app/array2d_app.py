@@ -832,7 +832,8 @@ def render_array2d_app():
         busy = s4_busy("calc_state", "conv_state", "inv_job_2d", "res_job")
         _render_results(cs, p, lambda qkey: _robust_spec(cs, qkey, busy))
         if cs["result"] is not None and not sc and lens is None and not step_regions:
-            st.caption(resonance_app.anomaly_caption(p, a1, a2, float(np.atleast_1d(cs["theta_deg_ar"])[0])))
+            st.caption(resonance_app.anomaly_caption(p, a1, a2, float(np.atleast_1d(cs["theta_deg_ar"])[0]),
+                                                       st.session_state.array_layers))
         if sc and cs["result"] is not None:
             st.caption(f"{_supercell_label(sc)}（周期 {np.linalg.norm(A1):.0f}×{np.linalg.norm(A2):.0f} nm）・"
                        "R_total も確認", help="周期が長いと伝搬する回折次数が増えるので、R0（鏡面反射）だけでなく "

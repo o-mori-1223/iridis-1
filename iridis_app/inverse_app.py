@@ -56,7 +56,8 @@ _DEFAULTS = {'inv_kind': 'color', 'inv_ignore_l': False, 'inv_lmin': 0.0, 'inv_a
              'inv_mie_side': 'none', 'inv_mie_wl': 380.0,
              'inv_mie_med_src': 'none', 'inv_mie_med_mat': 'SiO2', 'inv_mie_med_n': 1.45, 'inv_mie_med_k': 0.0,
              'inv_mie_med_hm': 'top', 'inv_mie_med_ratio': 0.5, 'inv_mie_med_h': 200.0,
-             'inv_mie_pref': 'none', 'inv_mie_eps': 2.0, 'inv_mie_eps_spec': 1.0}
+             'inv_mie_pref': 'none', 'inv_mie_eps': 2.0, 'inv_mie_eps_spec': 1.0,
+             'inv_mie_seed_on': False, 'inv_mie_seed_p': 200.0, 'inv_mie_seed_d': 120.0, 'inv_mie_seed_h': 100.0}
 for _th, _on, _hex in _COLOR_ANGLES:
     _DEFAULTS.update({f'inv_use_{int(_th)}': _on, f'inv_hex_{int(_th)}': _hex})
 
@@ -66,14 +67,14 @@ def restore_inputs(nk_namelist):
     ss = st.session_state
     saved = ss.get('inv_saved', {})
     for k, v in _DEFAULTS.items():
-        if k not in ss:
-            v = saved.get(k, v)
+        if ss.get(k) is None:   # 無い・None（選択を外せる入力欄の値が None で残ったもの）なら控えか既定値
+            v = v if saved.get(k) is None else saved[k]
             ss[k] = [m for m in v if m in nk_namelist] if k.endswith('mats') else v
 
 
 def remember_inputs():
     ss = st.session_state
-    ss['inv_saved'] = {**ss.get('inv_saved', {}), **{k: ss[k] for k in _DEFAULTS if k in ss}}
+    ss['inv_saved'] = {**ss.get('inv_saved', {}), **{k: ss[k] for k in _DEFAULTS if ss.get(k) is not None}}
 
 
 # ---------------------------------------------------------------- 目標
@@ -640,8 +641,11 @@ def render_results(res, result_key, nk_subst_fn, n_env):
                     f'<span style="font-size:12px;opacity:.8">上から {_layers_text(c["layers"])}</span>')
         else:
             pl = _pref_line(c, unit)
-            text = (f'{c["summary"]}  \n<span style="font-size:12px;opacity:.8">NumBasis {c["norder"]} の値'
+            text = (('📌 **入れた寸法**　' if c.get('seed') else '') + f'{c["summary"]}  \n'
+                    f'<span style="font-size:12px;opacity:.8">NumBasis {c["norder"]} の値'
                     + (f'（{c["norder_coarse"]} では {c["loss_coarse"]:.2f}）' if 'loss_coarse' in c else '') + '</span>'
+                    + ('  \n<span style="font-size:12px;color:#b8860b">⚠ 収束していない（次数を上げると値が 1 以上動く。'
+                       '順位は後ろに回した）</span>' if c.get('converged') is False and not c.get('pref') else '')
                     + (f'  \n<span style="font-size:12px">{pl}</span>' if pl else ''))
         c4.markdown(text, unsafe_allow_html=True)
     if res['kind'] == 'color':

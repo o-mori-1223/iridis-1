@@ -25,32 +25,49 @@ GRID_MAX = 160
 
 
 # ---------------------------------------------------------------- 粒子の形
-def particle_info(layers, material):
-    """layers（top-first、S4 に渡すもの）のうち、材料 material の円を持つ層 → 粒子の形。
-    {'material', 'slices': [{'layer': 層の番号, 'z_top_nm', 'thickness_nm', 'radius_nm', 'bg_material'}, …],
-     'center_nm': (cx, cy, z)（体積の重心。z は S4 の座標）, 'height_nm', 'volume_nm3', 'z_top_nm', 'z_bottom_nm'}。
-    粒子の円が 1 層に 2 つ以上ある、または中心がそろっていない構造は扱わない（ValueError）。"""
-    z, slices, centers = 0.0, [], set()
+def particles_info(layers, material):
+    """layers（top-first、S4 に渡すもの）の中の、材料 material の粒子 → [粒子]（上から）。
+    同じ中心 (cx, cy) の円が続けて並ぶ層を 1 つの粒子とみなす（オパールでは 1 つの層に別の球の断面が並ぶ）。
+    粒子 = {'material', 'slices': [{'layer', 'z_top_nm', 'thickness_nm', 'radius_nm', 'bg_material'}, …],
+    'center_nm': (cx, cy, z)（体積の重心。z は S4 の座標）, 'height_nm', 'volume_nm3', 'z_top_nm', 'z_bottom_nm'}。"""
+    z, done, open_ = 0.0, [], {}
     for i, L in enumerate(layers):
-        disks = [d for d in L.get('disks', []) if d['material'] == material and d['radius_nm'] > 0]
-        if len(disks) > 1:
-            raise ValueError('1 つの層に同じ材料の粒子が 2 つ以上あります（周期領域は扱えません）。')
-        if disks:
-            d = disks[0]
-            centers.add((round(d['cx_nm'], 6), round(d['cy_nm'], 6)))
-            slices.append({'layer': i, 'z_top_nm': z, 'thickness_nm': float(L['thickness_nm']),
-                           'radius_nm': float(d['radius_nm']), 'bg_material': L['bg_material']})
+        seen = set()
+        for d in L.get('disks', []):
+            if d['material'] != material or d['radius_nm'] <= 0:
+                continue
+            key = (round(d['cx_nm'], 6), round(d['cy_nm'], 6))
+            if key in seen:
+                raise ValueError('1 つの層の同じ位置に同じ材料の円が 2 つあります（扱えません）。')
+            seen.add(key)
+            p = open_.get(key)
+            if p is None or p['slices'][-1]['layer'] != i - 1:
+                if p is not None:
+                    done.append(p)
+                p = open_[key] = {'key': key, 'slices': []}
+            p['slices'].append({'layer': i, 'z_top_nm': z, 'thickness_nm': float(L['thickness_nm']),
+                                'radius_nm': float(d['radius_nm']), 'bg_material': L['bg_material']})
         z += float(L['thickness_nm'])
-    if not slices:
+    done += list(open_.values())
+    if not done:
         raise ValueError(f'材料 {material} の粒子が層構成にありません。')
-    if len(centers) > 1:
-        raise ValueError('粒子の層ごとに中心がずれています（扱えません）。')
-    vols = np.array([np.pi * s['radius_nm'] ** 2 * s['thickness_nm'] for s in slices])
-    zc = float(np.sum(vols * np.array([s['z_top_nm'] + 0.5 * s['thickness_nm'] for s in slices])) / np.sum(vols))
-    cx, cy = next(iter(centers))
-    top, bot = slices[0]['z_top_nm'], slices[-1]['z_top_nm'] + slices[-1]['thickness_nm']
-    return {'material': material, 'slices': slices, 'center_nm': (float(cx), float(cy), zc),
-            'height_nm': bot - top, 'volume_nm3': float(np.sum(vols)), 'z_top_nm': top, 'z_bottom_nm': bot}
+    out = []
+    for p in done:
+        sl = p['slices']
+        vols = np.array([np.pi * s['radius_nm'] ** 2 * s['thickness_nm'] for s in sl])
+        zc = float(np.sum(vols * np.array([s['z_top_nm'] + 0.5 * s['thickness_nm'] for s in sl])) / np.sum(vols))
+        top, bot = sl[0]['z_top_nm'], sl[-1]['z_top_nm'] + sl[-1]['thickness_nm']
+        out.append({'material': material, 'slices': sl, 'center_nm': (float(p['key'][0]), float(p['key'][1]), zc),
+                    'height_nm': bot - top, 'volume_nm3': float(np.sum(vols)), 'z_top_nm': top, 'z_bottom_nm': bot})
+    return sorted(out, key=lambda q: q['center_nm'][2])
+
+
+def particle_info(layers, material):
+    """粒子が 1 つだけの構造の粒子（particles_info の 1 つ目）。2 つ以上なら ValueError。"""
+    parts = particles_info(layers, material)
+    if len(parts) > 1:
+        raise ValueError(f'材料 {material} の粒子が {len(parts)} 個あります（1 個の構造だけ）。')
+    return parts[0]
 
 
 def total_thickness_nm(layers):
@@ -173,14 +190,15 @@ def _particle_points(spec, part, a1_nm, a2_nm, n):
 # ---------------------------------------------------------------- ワーカーのタスク
 def analyze_wavelength(task):
     """1 波長: R0・R_total・T0・T_total・吸収の内訳・多重極の散乱断面積（偏光ごとに解いて平均）。
+    粒子が複数（オパール）なら、多重極は粒子ごと（'ED_each' など、上から）と、その平均（'ED' など）。
 
     task = (wl_nm, spec, nk_map_wl, n_env, n_sub)。spec: {'a1_um', 'a2_um', 'norder', 'layers', 'theta_deg',
     'phi_deg', 'pols': [ψ, …]（0 = s、90 = p。複数なら平均）, 'material'（粒子の材料）, 'exact': bool}。
     多重極は S4 の座標（右手系、z は層の並びの向き）のまま計算する（散乱断面積は向きによらない）。"""
     wl, spec, nk_map_wl, n_env, n_sub = task
     sim, layers, names, fn_map, env_fn, sub_fn = _build_sim(spec, nk_map_wl, n_env, n_sub)
-    part = particle_info(layers, spec['material'])
-    part_layers = [s['layer'] for s in part['slices']]
+    parts = particles_info(layers, spec['material'])
+    part_layers = sorted({s['layer'] for p in parts for s in p['slices']})
     a1_nm, a2_nm = np.array(spec['a1_um']) * 1000.0, np.array(spec['a2_um']) * 1000.0
     eps_p = _eps_of(spec['material'], nk_map_wl, n_env, n_sub)
     k_par = _k_par_nm(wl, n_env, spec['theta_deg'], spec['phi_deg'])
@@ -188,20 +206,28 @@ def analyze_wavelength(task):
     for psi in spec['pols']:
         r0, rt, t0, tt = _solve(sim, wl, spec, names, fn_map, env_fn, sub_fn, psi)
         n = grid_size(a1_nm, a2_nm, sim.GetBasisSet())
-        pts_all, P_all, dV_all = [], [], []
-        for z, mask, pts, dV, bg, xy_abs in _particle_points(spec, part, a1_nm, a2_nm, n):
-            E, _ = _grid_fields(sim, z, n)
-            Ein = E[mask] * np.exp(1j * (xy_abs @ k_par))[:, None]
-            pts_all.append(pts)
-            P_all.append((eps_p - _eps_of(bg, nk_map_wl, n_env, n_sub)) * Ein)
-            dV_all.append(np.full(len(pts), dV))
-        mom = multipoles(np.vstack(pts_all), np.vstack(P_all), np.concatenate(dV_all), wl, n_env,
-                         exact=spec.get('exact', True))
-        C = cross_sections(mom, wl, n_env)
+        cache = {}                       # 高さごとの場（オパールでは同じ高さに別の球の断面がある）
+        per = []
+        for part in parts:
+            pts_all, P_all, dV_all = [], [], []
+            for z, mask, pts, dV, bg, xy_abs in _particle_points(spec, part, a1_nm, a2_nm, n):
+                zk = round(z, 6)
+                if zk not in cache:
+                    cache[zk] = _grid_fields(sim, z, n)[0]
+                Ein = cache[zk][mask] * np.exp(1j * (xy_abs @ k_par))[:, None]
+                pts_all.append(pts)
+                P_all.append((eps_p - _eps_of(bg, nk_map_wl, n_env, n_sub)) * Ein)
+                dV_all.append(np.full(len(pts), dV))
+            mom = multipoles(np.vstack(pts_all), np.vstack(P_all), np.concatenate(dV_all), wl, n_env,
+                             exact=spec.get('exact', True))
+            per.append(cross_sections(mom, wl, n_env))
         a_part, a_other = _layer_absorption(sim, layers, part_layers)
-        vals = dict(R0=r0, R_total=rt, T0=t0, T_total=tt, A_particle=a_part, A_other=a_other, **C)
+        vals = dict(R0=r0, R_total=rt, T0=t0, T_total=tt, A_particle=a_part, A_other=a_other,
+                    **{q: float(np.mean([c[q] for c in per])) for q in per[0]})
         for k, v in vals.items():
             acc[k] = acc.get(k, 0.0) + float(v) / len(spec['pols'])
+        for q in per[0]:
+            acc[q + '_each'] = acc.get(q + '_each', 0.0) + np.array([c[q] for c in per]) / len(spec['pols'])
     acc['n_grid'] = n
     return acc
 
@@ -214,7 +240,8 @@ def field_maps(task):
     成分は (x, y, z) で z は上向き）, 'xy'（[n, n, 2] 横の断面の点の位置）, 'Exy', 'Hxy', 'z_xy', 'R0', 'n_env', 'part'}。"""
     wl, spec, nk_map_wl, n_env, n_sub, z_list = task
     sim, layers, names, fn_map, env_fn, sub_fn = _build_sim(spec, nk_map_wl, n_env, n_sub)
-    part = particle_info(layers, spec['material'])
+    parts = particles_info(layers, spec['material'])
+    part = parts[0]                                # 一番上の粒子の中心を通る断面
     a1_nm, a2_nm = np.array(spec['a1_um']) * 1000.0, np.array(spec['a2_um']) * 1000.0
     r0, rt, t0, tt = _solve(sim, wl, spec, names, fn_map, env_fn, sub_fn, spec['pols'][0])
     n = grid_size(a1_nm, a2_nm, sim.GetBasisSet())
@@ -247,7 +274,60 @@ def field_maps(task):
             'xy': xy - (cx, cy), 'Exy': Exy, 'Hxy': Hxy, 'z_xy': z_surface - zc, 'R0': float(r0),
             'n_env': float(np.real(n_env)), 'u1': u1, 'u2': u2,
             'part': [{'z_lo': z_surface - (s['z_top_nm'] + s['thickness_nm']), 'z_hi': z_surface - s['z_top_nm'],
-                      'r': s['radius_nm']} for s in part['slices']]}
+                      'r': s['radius_nm']} for s in part['slices']],
+            'outline1': _cut_outlines(parts, (cx, cy), u1, a1_nm, a2_nm, z_surface, (s1.min(), s1.max())),
+            'outline2': _cut_outlines(parts, (cx, cy), u2, a1_nm, a2_nm, z_surface, (s2.min(), s2.max())),
+            'circles_xy': _plane_circles(layers, spec['material'], zc, (cx, cy), a1_nm, a2_nm, xy - (cx, cy))}
+
+
+def _images(a1_nm, a2_nm, m=2):
+    return [i * np.asarray(a1_nm) + j * np.asarray(a2_nm) for i in range(-m, m + 1) for j in range(-m, m + 1)]
+
+
+def _cut_outlines(parts, center, u, a1_nm, a2_nm, z_surface, s_range):
+    """縦の断面（center を通り u の向き）が切る粒子の輪郭 → [[{'z_lo', 'z_hi', 's_lo', 's_hi'}（上から）], …]
+    （粒子・周期像ごと。高さは基板の表面 = 0 の上向き）。"""
+    c, u = np.asarray(center, float), np.asarray(u, float)
+    out = []
+    for p in parts:
+        for img in _images(a1_nm, a2_nm):
+            q = np.asarray(p['center_nm'][:2]) + img - c
+            s0, dperp = float(q @ u), abs(float(q[0] * u[1] - q[1] * u[0]))
+            rows = []
+            for sl in p['slices']:
+                if sl['radius_nm'] <= dperp:
+                    continue
+                h = float(np.sqrt(sl['radius_nm'] ** 2 - dperp ** 2))
+                lo, hi = max(s0 - h, s_range[0]), min(s0 + h, s_range[1])
+                if lo < hi:
+                    rows.append({'z_lo': z_surface - (sl['z_top_nm'] + sl['thickness_nm']),
+                                 'z_hi': z_surface - sl['z_top_nm'], 's_lo': lo, 's_hi': hi})
+            if rows:
+                out.append(rows)
+    return out
+
+
+def _plane_circles(layers, material, z_nm, center, a1_nm, a2_nm, xy_rel):
+    """横の断面（S4 の高さ z_nm）にある粒子の円 → [(x, y, r)]（center から、表示の範囲にかかる周期像も）。"""
+    z, L = 0.0, None
+    for L_ in layers:
+        if z <= z_nm < z + L_['thickness_nm']:
+            L = L_
+            break
+        z += L_['thickness_nm']
+    if L is None:
+        return []
+    x0, x1, y0, y1 = xy_rel[..., 0].min(), xy_rel[..., 0].max(), xy_rel[..., 1].min(), xy_rel[..., 1].max()
+    out = []
+    for d in L.get('disks', []):
+        if d['material'] != material:
+            continue
+        for img in _images(a1_nm, a2_nm):
+            x, y = d['cx_nm'] + img[0] - center[0], d['cy_nm'] + img[1] - center[1]
+            r = d['radius_nm']
+            if x + r > x0 and x - r < x1 and y + r > y0 and y - r < y1:
+                out.append((float(x), float(y), float(r)))
+    return out
 
 
 # ---------------------------------------------------------------- 呼び出し側（並列）
@@ -265,6 +345,9 @@ def solve_spectrum(spec, wls, nk_fn_map, env_fn, sub_fn, stop_event=None, progre
     res = s4_parallel._run(analyze_wavelength, tasks, progress_cb, stop_event, max_inflight=conc)
     keys = ('R0', 'R_total', 'T0', 'T_total', 'A_particle', 'A_other', 'ED', 'MD', 'EQ', 'MQ')
     out = {k: np.array([r[k] if r else np.nan for r in res]) for k in keys}
+    n_part = next((len(r['ED_each']) for r in res if r), 1)
+    for q in ('ED', 'MD', 'EQ', 'MQ'):          # [波長, 粒子（上から）]
+        out[q + '_each'] = np.array([r[q + '_each'] if r else np.full(n_part, np.nan) for r in res])
     out['computed'] = np.array([r is not None for r in res])
     return out
 
